@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
+import fs from 'node:fs';
+import path from 'node:path';
 import { unzipSync, strFromU8 } from 'fflate';
 import { ANDROID_PROJECT_FILES, buildAndroidProjectZipBytes } from './androidProject';
 import { fromBase64Url, unpackBinaryChunk } from '../core/protocol';
@@ -273,3 +275,23 @@ test('bundled offline_index.html is 100% self-contained and its pure-JS @noble c
   assert.equal(h.digestHex(), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
 });
 
+test('materialized android/ directory and root .github/workflows/android-build.yml stay in sync with ZIP sources', () => {
+  const rootWorkflow = fs.readFileSync('.github/workflows/android-build.yml', 'utf8');
+  assert.ok(rootWorkflow.includes('working-directory: android'));
+  assert.ok(rootWorkflow.includes('path: android/dist/NATBeam-debug.apk'));
+  assert.ok(rootWorkflow.includes('files: android/dist/NATBeam-debug.apk'));
+  assert.ok(rootWorkflow.includes('steps.keystore.outputs.enabled'));
+  assert.equal(rootWorkflow.includes('(`$APK_ABI`)'), false);
+  for (const line of rootWorkflow.split('\n')) {
+    if (/^\s*if:/.test(line)) {
+      assert.equal(line.includes('secrets.'), false, `GitHub Actions forbids secrets in if: (${line.trim()})`);
+    }
+  }
+
+  for (const file of ANDROID_PROJECT_FILES) {
+    if (file.path === '.github/workflows/android-build.yml') continue;
+    const diskPath = path.join('android', file.path);
+    assert.ok(fs.existsSync(diskPath), `Missing materialized file: ${diskPath}`);
+    assert.equal(fs.readFileSync(diskPath, 'utf8'), file.content, `Drifted file: ${diskPath}`);
+  }
+});

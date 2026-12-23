@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">NATBeam</string>
+    <string name="transfer_channel_name">File Transfers</string>
+    <string name="transfer_channel_desc">Shows live progress, speed, and ETA for active transfers.</string>
+</resources>
