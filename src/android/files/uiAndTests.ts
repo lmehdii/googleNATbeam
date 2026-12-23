@@ -110,6 +110,7 @@ import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalGetImage::class)
 @Composable
@@ -128,7 +129,13 @@ fun QrScannerScreen(
     var torchOn by remember { mutableStateOf(false) }
     var galleryMessage by remember { mutableStateOf("") }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    val providerRef = remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    val analysisRef = remember { mutableStateOf<ImageAnalysis?>(null) }
     val delivered = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
+    val scannerClosed = remember { AtomicBoolean(false) }
+    val inFlightScans = remember { AtomicInteger(0) }
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
 
     val scanner = remember {
         val options = BarcodeScannerOptions.Builder()
@@ -138,6 +145,22 @@ fun QrScannerScreen(
     }
     val executor = remember { Executors.newSingleThreadExecutor() }
 
+    val closeScannerIfIdle = remember {
+        {
+            if (disposed.get() && inFlightScans.get() <= 0 && scannerClosed.compareAndSet(false, true)) {
+                runCatching { scanner.close() }
+            }
+        }
+    }
+
+    val deliverQr: (String) -> Unit = remember(onQrScanned, mainExecutor) {
+        { raw ->
+            if (raw.isNotBlank() && delivered.compareAndSet(false, true)) {
+                mainExecutor.execute { onQrScanned(raw) }
+            }
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> hasPermission = granted }
@@ -145,24 +168,33 @@ fun QrScannerScreen(
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        if (uri == null || disposed.get()) return@rememberLauncherForActivityResult
         galleryMessage = "Scanning image…"
         runCatching {
             val image = InputImage.fromFilePath(context, uri)
+            inFlightScans.incrementAndGet()
             scanner.process(image)
                 .addOnSuccessListener { barcodes ->
                     val value = barcodes.firstNotNullOfOrNull { it.rawValue?.takeIf { s -> s.isNotBlank() } }
-                    if (value != null && delivered.compareAndSet(false, true)) {
-                        onQrScanned(value)
-                    } else {
+                    if (value != null) {
+                        deliverQr(value)
+                    } else if (!disposed.get()) {
                         galleryMessage = "No QR code found in the selected image."
                     }
                 }
                 .addOnFailureListener {
-                    galleryMessage = "Could not read QR code from that image."
+                    if (!disposed.get()) {
+                        galleryMessage = "Could not read QR code from that image."
+                    }
+                }
+                .addOnCompleteListener {
+                    inFlightScans.decrementAndGet()
+                    closeScannerIfIdle()
                 }
         }.onFailure {
-            galleryMessage = "Could not open the selected image."
+            if (!disposed.get()) {
+                galleryMessage = "Could not open the selected image."
+            }
         }
     }
 
@@ -174,9 +206,15 @@ fun QrScannerScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            disposed.set(true)
+            runCatching { analysisRef.value?.clearAnalyzer() }
+            analysisRef.value = null
             runCatching { boundCamera?.cameraControl?.enableTorch(false) }
-            scanner.close()
-            executor.shutdown()
+            boundCamera = null
+            runCatching { providerRef.value?.unbindAll() }
+            providerRef.value = null
+            runCatching { if (!executor.isShutdown) executor.shutdown() }
+            closeScannerIfIdle()
         }
     }
 
@@ -192,33 +230,54 @@ fun QrScannerScreen(
                     val previewView = PreviewView(ctx)
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener({
+                        if (disposed.get()) return@addListener
                         runCatching {
                             val provider = providerFuture.get()
+                            if (disposed.get()) return@addListener
+                            providerRef.value = provider
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
                             val analysis = ImageAnalysis.Builder()
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
+                            analysisRef.value = analysis
                             analysis.setAnalyzer(executor) { imageProxy ->
+                                if (disposed.get() || delivered.get()) {
+                                    imageProxy.close()
+                                    return@setAnalyzer
+                                }
                                 val mediaImage = imageProxy.image
-                                if (mediaImage != null && !delivered.get()) {
+                                if (mediaImage == null) {
+                                    imageProxy.close()
+                                    return@setAnalyzer
+                                }
+                                runCatching {
                                     val input = InputImage.fromMediaImage(
                                         mediaImage,
                                         imageProxy.imageInfo.rotationDegrees
                                     )
+                                    inFlightScans.incrementAndGet()
                                     scanner.process(input)
                                         .addOnSuccessListener { barcodes ->
+                                            if (disposed.get()) return@addOnSuccessListener
                                             val raw = barcodes.firstNotNullOfOrNull {
                                                 it.rawValue?.takeIf { s -> s.isNotBlank() }
                                             }
-                                            if (raw != null && delivered.compareAndSet(false, true)) {
-                                                onQrScanned(raw)
+                                            if (raw != null) {
+                                                deliverQr(raw)
                                             }
                                         }
-                                        .addOnCompleteListener { imageProxy.close() }
-                                } else {
-                                    imageProxy.close()
+                                        .addOnFailureListener {
+                                            // Ignore transient frame decode failures
+                                        }
+                                        .addOnCompleteListener {
+                                            runCatching { imageProxy.close() }
+                                            inFlightScans.decrementAndGet()
+                                            closeScannerIfIdle()
+                                        }
+                                }.onFailure {
+                                    runCatching { imageProxy.close() }
                                 }
                             }
                             provider.unbindAll()
@@ -229,7 +288,7 @@ fun QrScannerScreen(
                                 analysis
                             )
                         }
-                    }, ContextCompat.getMainExecutor(ctx))
+                    }, mainExecutor)
                     previewView
                 }
             )
@@ -588,7 +647,9 @@ class NatBeamViewModel(
 
     private var lanTransport: DirectLanTransport? = null
     private var localWebServer: LocalWebServer? = null
+    private var roomSetupJob: Job? = null
     private var lanRaceJob: Job? = null
+    private val roomGeneration = AtomicLong(0L)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val trackerSockets = ConcurrentHashMap<String, WebSocket>()
@@ -638,7 +699,12 @@ class NatBeamViewModel(
     fun currentInviteUrl(): String =
         NatBeamProtocol.buildInviteUrl(_uiState.value.settings.webBaseUrl, roomCode, roomKeyB64u)
 
-    fun startRoom(code: String, keyB64u: String?, asHost: Boolean) {
+    fun startRoom(
+        code: String,
+        keyB64u: String?,
+        asHost: Boolean,
+        onLanReady: (() -> Unit)? = null
+    ) {
         val normalized = NatBeamProtocol.normalizeRoomCode(code)
         val keyBytes = keyB64u?.let { runCatching { NatBeamCrypto.decodeBase64Url(it) }.getOrNull() }
             ?.takeIf { it.size == 32 }
@@ -652,15 +718,13 @@ class NatBeamViewModel(
             savedStateHandle["host_room_key"] = encodedKey
         }
 
+        val gen = roomGeneration.incrementAndGet()
         roomCode = normalized
         roomKeyBytes = keyBytes
         roomKeyB64u = encodedKey
         infoHashBinary = NatBeamCrypto.toLatin1String(NatBeamCrypto.deriveInfoHash(normalized))
         peerId = NatBeamProtocol.generatePeerId()
         blockedReason = ""
-
-        tearDownTransports()
-        tempStorage.cleanupStaleFiles()
 
         val sas = NatBeamCrypto.computeSasWords(normalized, encodedKey)
         _uiState.update {
@@ -676,21 +740,33 @@ class NatBeamViewModel(
                 directSignalStatus = "",
                 noticeTitle = "",
                 noticeMessage = "",
-                noticeIsError = false
+                noticeIsError = false,
+                lanRaceActive = true
             )
         }
 
-        startLanLayer()
-        startLocalWebServer()
-        // Happy Eyeballs LAN-first race: give NSD + UDP HMAC probe 900 ms before touching public trackers.
+        roomSetupJob?.cancel()
         lanRaceJob?.cancel()
-        lanRaceJob = viewModelScope.launch {
-            _uiState.update { it.copy(lanRaceActive = true) }
-            delay(NatBeamProtocol.LAN_HEAD_START_MS)
-            _uiState.update { it.copy(lanRaceActive = false) }
-            val hasDirectLanPeer = sessions.values.any { it.transport != TransportKind.WEBRTC }
-            if (!hasDirectLanPeer && !_uiState.value.hotspot.active) {
-                reconnectTrackers()
+        roomSetupJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching { tearDownTransports() }
+            runCatching { tempStorage.cleanupStaleFiles() }
+            if (roomGeneration.get() != gen) return@launch
+
+            runCatching { startLanLayer() }
+            runCatching { startLocalWebServer() }
+            if (roomGeneration.get() != gen) return@launch
+
+            runCatching { onLanReady?.invoke() }
+
+            // Happy Eyeballs LAN-first race: give NSD + UDP HMAC probe 900 ms before touching public trackers.
+            lanRaceJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(NatBeamProtocol.LAN_HEAD_START_MS)
+                if (roomGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lanRaceActive = false) }
+                val hasDirectLanPeer = sessions.values.any { it.transport != TransportKind.WEBRTC }
+                if (!hasDirectLanPeer && !_uiState.value.hotspot.active) {
+                    runCatching { reconnectTrackers() }
+                }
             }
         }
     }
@@ -721,44 +797,53 @@ class NatBeamViewModel(
         }
         val parsed = NatBeamProtocol.parseInviteInput(trimmed)
         if (parsed != null) {
-            startRoom(parsed.room, parsed.key ?: roomKeyB64u, asHost = false)
-            // If the QR points to a private LAN host (e.g. http://192.168.43.1:45457/?room=...#k=...),
-            // immediately probe/connect directly on the LAN TCP port too.
-            runCatching {
+            val lanProbeHost = runCatching {
                 val uri = java.net.URI(trimmed)
                 val host = uri.host.orEmpty()
-                if (NatBeamProtocol.isPrivateLanHost(host)) {
-                    lanTransport?.connect(host, NatBeamProtocol.LAN_TCP_PORT)
+                if (NatBeamProtocol.isPrivateLanHost(host)) host else null
+            }.getOrNull()
+            startRoom(
+                code = parsed.room,
+                keyB64u = parsed.key ?: roomKeyB64u,
+                asHost = false,
+                onLanReady = lanProbeHost?.let { host ->
+                    { lanTransport?.connect(host, NatBeamProtocol.LAN_TCP_PORT) }
                 }
-            }
+            )
         } else {
             showNotice("Invalid QR code", "Scan a NATBeam invite link, hotspot QR, or NB1/NB2 handshake QR.", isError = true)
         }
     }
 
     private fun handleHotspotAppJoin(hs: NatBeamProtocol.HotspotJoinPayload) {
-        startRoom(hs.room, hs.key, asHost = false)
-        showNotice("Offline Hotspot", "Joining \${hs.ssid.ifBlank { "host hotspot" }}…", isError = false)
-        if (hs.ssid.isNotBlank()) {
-            hotspotManager.connectGuestToHotspot(
-                ssid = hs.ssid,
-                password = hs.password,
-                onConnected = {
-                    lanTransport?.connect(hs.hostIp, hs.tcpPort)
-                    showNotice("Offline Hotspot", "Connected to host Wi-Fi. Linking directly…", isError = false)
-                },
-                onUnavailable = {
-                    showNotice(
-                        "Join Wi-Fi manually",
-                        "Connect to \${hs.ssid} in Wi-Fi settings, then tap Retry or rescan.",
-                        isError = true
+        startRoom(
+            code = hs.room,
+            keyB64u = hs.key,
+            asHost = false,
+            onLanReady = {
+                if (hs.ssid.isNotBlank()) {
+                    hotspotManager.connectGuestToHotspot(
+                        ssid = hs.ssid,
+                        password = hs.password,
+                        onConnected = {
+                            lanTransport?.connect(hs.hostIp, hs.tcpPort)
+                            showNotice("Offline Hotspot", "Connected to host Wi-Fi. Linking directly…", isError = false)
+                        },
+                        onUnavailable = {
+                            showNotice(
+                                "Join Wi-Fi manually",
+                                "Connect to \${hs.ssid} in Wi-Fi settings, then tap Retry or rescan.",
+                                isError = true
+                            )
+                            lanTransport?.connect(hs.hostIp, hs.tcpPort)
+                        }
                     )
+                } else {
                     lanTransport?.connect(hs.hostIp, hs.tcpPort)
                 }
-            )
-        } else {
-            lanTransport?.connect(hs.hostIp, hs.tcpPort)
-        }
+            }
+        )
+        showNotice("Offline Hotspot", "Joining \${hs.ssid.ifBlank { "host hotspot" }}…", isError = false)
     }
 
     fun handleDeepLink(uri: Uri) {
@@ -2259,9 +2344,14 @@ class NatBeamViewModel(
         cancelAllActiveTransfers()
         trackerSockets.values.forEach { runCatching { it.close(1000, "room change") } }
         trackerSockets.clear()
-        pendingOffers.values.forEach { (pc, _) -> rtcManager.closePeerConnection(pc) }
+        val sessionPcs = sessions.values.mapNotNull { it.pc }.toSet()
+        pendingOffers.values.forEach { (pc, _) ->
+            if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
+        }
         pendingOffers.clear()
-        pendingDirectOfferPc?.let { rtcManager.closePeerConnection(it) }
+        pendingDirectOfferPc?.let { pc ->
+            if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
+        }
         pendingDirectOfferPc = null
         sessions.keys.toList().forEach { closeSession(it) }
         lanDiscovery.stopAll()
@@ -2273,6 +2363,7 @@ class NatBeamViewModel(
     }
 
     override fun onCleared() {
+        roomSetupJob?.cancel()
         TransferForegroundService.onCancelRequested = null
         networkCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
         tearDownTransports()

@@ -197,6 +197,21 @@ test('critical Android 14/15, LAN-first race, Hotspot HTTP/WS server, WebRTC bac
   assert.ok(vm.includes('put("verified",'));
   assert.ok(vm.includes('put("mode",'));
   assert.ok(vm.includes('sha.reset()'));
+  assert.ok(vm.includes('roomSetupJob = viewModelScope.launch(Dispatchers.IO)'));
+  assert.ok(vm.includes('onLanReady'));
+
+  // QR scanner lifecycle teardown safety (prevents RejectedExecutionException / closed ML Kit detector crash)
+  const scanner = byPath('app/src/main/java/com/natbeam/app/ui/QrScannerScreen.kt');
+  assert.ok(scanner.includes('clearAnalyzer()'));
+  assert.ok(scanner.includes('unbindAll()'));
+  assert.ok(scanner.includes('inFlightScans'));
+  assert.ok(scanner.includes('closeScannerIfIdle()'));
+  assert.ok(scanner.includes('mainExecutor.execute'));
+
+  // ServerSocket sets reuseAddress before bind()
+  const lanTcp = byPath('app/src/main/java/com/natbeam/app/transport/DirectLanTransport.kt');
+  assert.ok(lanTcp.includes('bind(InetSocketAddress(preferredPort))'));
+  assert.ok(ws.includes('bind(InetSocketAddress(preferredPort))'));
 
   // Compose UI parity & security rules
   const screen = byPath('app/src/main/java/com/natbeam/app/ui/NatBeamScreen.kt');

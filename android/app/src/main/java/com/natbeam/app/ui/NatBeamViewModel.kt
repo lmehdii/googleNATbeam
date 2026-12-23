@@ -156,7 +156,9 @@ class NatBeamViewModel(
 
     private var lanTransport: DirectLanTransport? = null
     private var localWebServer: LocalWebServer? = null
+    private var roomSetupJob: Job? = null
     private var lanRaceJob: Job? = null
+    private val roomGeneration = AtomicLong(0L)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val trackerSockets = ConcurrentHashMap<String, WebSocket>()
@@ -206,7 +208,12 @@ class NatBeamViewModel(
     fun currentInviteUrl(): String =
         NatBeamProtocol.buildInviteUrl(_uiState.value.settings.webBaseUrl, roomCode, roomKeyB64u)
 
-    fun startRoom(code: String, keyB64u: String?, asHost: Boolean) {
+    fun startRoom(
+        code: String,
+        keyB64u: String?,
+        asHost: Boolean,
+        onLanReady: (() -> Unit)? = null
+    ) {
         val normalized = NatBeamProtocol.normalizeRoomCode(code)
         val keyBytes = keyB64u?.let { runCatching { NatBeamCrypto.decodeBase64Url(it) }.getOrNull() }
             ?.takeIf { it.size == 32 }
@@ -220,15 +227,13 @@ class NatBeamViewModel(
             savedStateHandle["host_room_key"] = encodedKey
         }
 
+        val gen = roomGeneration.incrementAndGet()
         roomCode = normalized
         roomKeyBytes = keyBytes
         roomKeyB64u = encodedKey
         infoHashBinary = NatBeamCrypto.toLatin1String(NatBeamCrypto.deriveInfoHash(normalized))
         peerId = NatBeamProtocol.generatePeerId()
         blockedReason = ""
-
-        tearDownTransports()
-        tempStorage.cleanupStaleFiles()
 
         val sas = NatBeamCrypto.computeSasWords(normalized, encodedKey)
         _uiState.update {
@@ -244,21 +249,33 @@ class NatBeamViewModel(
                 directSignalStatus = "",
                 noticeTitle = "",
                 noticeMessage = "",
-                noticeIsError = false
+                noticeIsError = false,
+                lanRaceActive = true
             )
         }
 
-        startLanLayer()
-        startLocalWebServer()
-        // Happy Eyeballs LAN-first race: give NSD + UDP HMAC probe 900 ms before touching public trackers.
+        roomSetupJob?.cancel()
         lanRaceJob?.cancel()
-        lanRaceJob = viewModelScope.launch {
-            _uiState.update { it.copy(lanRaceActive = true) }
-            delay(NatBeamProtocol.LAN_HEAD_START_MS)
-            _uiState.update { it.copy(lanRaceActive = false) }
-            val hasDirectLanPeer = sessions.values.any { it.transport != TransportKind.WEBRTC }
-            if (!hasDirectLanPeer && !_uiState.value.hotspot.active) {
-                reconnectTrackers()
+        roomSetupJob = viewModelScope.launch(Dispatchers.IO) {
+            runCatching { tearDownTransports() }
+            runCatching { tempStorage.cleanupStaleFiles() }
+            if (roomGeneration.get() != gen) return@launch
+
+            runCatching { startLanLayer() }
+            runCatching { startLocalWebServer() }
+            if (roomGeneration.get() != gen) return@launch
+
+            runCatching { onLanReady?.invoke() }
+
+            // Happy Eyeballs LAN-first race: give NSD + UDP HMAC probe 900 ms before touching public trackers.
+            lanRaceJob = viewModelScope.launch(Dispatchers.IO) {
+                delay(NatBeamProtocol.LAN_HEAD_START_MS)
+                if (roomGeneration.get() != gen) return@launch
+                _uiState.update { it.copy(lanRaceActive = false) }
+                val hasDirectLanPeer = sessions.values.any { it.transport != TransportKind.WEBRTC }
+                if (!hasDirectLanPeer && !_uiState.value.hotspot.active) {
+                    runCatching { reconnectTrackers() }
+                }
             }
         }
     }
@@ -289,44 +306,53 @@ class NatBeamViewModel(
         }
         val parsed = NatBeamProtocol.parseInviteInput(trimmed)
         if (parsed != null) {
-            startRoom(parsed.room, parsed.key ?: roomKeyB64u, asHost = false)
-            // If the QR points to a private LAN host (e.g. http://192.168.43.1:45457/?room=...#k=...),
-            // immediately probe/connect directly on the LAN TCP port too.
-            runCatching {
+            val lanProbeHost = runCatching {
                 val uri = java.net.URI(trimmed)
                 val host = uri.host.orEmpty()
-                if (NatBeamProtocol.isPrivateLanHost(host)) {
-                    lanTransport?.connect(host, NatBeamProtocol.LAN_TCP_PORT)
+                if (NatBeamProtocol.isPrivateLanHost(host)) host else null
+            }.getOrNull()
+            startRoom(
+                code = parsed.room,
+                keyB64u = parsed.key ?: roomKeyB64u,
+                asHost = false,
+                onLanReady = lanProbeHost?.let { host ->
+                    { lanTransport?.connect(host, NatBeamProtocol.LAN_TCP_PORT) }
                 }
-            }
+            )
         } else {
             showNotice("Invalid QR code", "Scan a NATBeam invite link, hotspot QR, or NB1/NB2 handshake QR.", isError = true)
         }
     }
 
     private fun handleHotspotAppJoin(hs: NatBeamProtocol.HotspotJoinPayload) {
-        startRoom(hs.room, hs.key, asHost = false)
-        showNotice("Offline Hotspot", "Joining ${hs.ssid.ifBlank { "host hotspot" }}…", isError = false)
-        if (hs.ssid.isNotBlank()) {
-            hotspotManager.connectGuestToHotspot(
-                ssid = hs.ssid,
-                password = hs.password,
-                onConnected = {
-                    lanTransport?.connect(hs.hostIp, hs.tcpPort)
-                    showNotice("Offline Hotspot", "Connected to host Wi-Fi. Linking directly…", isError = false)
-                },
-                onUnavailable = {
-                    showNotice(
-                        "Join Wi-Fi manually",
-                        "Connect to ${hs.ssid} in Wi-Fi settings, then tap Retry or rescan.",
-                        isError = true
+        startRoom(
+            code = hs.room,
+            keyB64u = hs.key,
+            asHost = false,
+            onLanReady = {
+                if (hs.ssid.isNotBlank()) {
+                    hotspotManager.connectGuestToHotspot(
+                        ssid = hs.ssid,
+                        password = hs.password,
+                        onConnected = {
+                            lanTransport?.connect(hs.hostIp, hs.tcpPort)
+                            showNotice("Offline Hotspot", "Connected to host Wi-Fi. Linking directly…", isError = false)
+                        },
+                        onUnavailable = {
+                            showNotice(
+                                "Join Wi-Fi manually",
+                                "Connect to ${hs.ssid} in Wi-Fi settings, then tap Retry or rescan.",
+                                isError = true
+                            )
+                            lanTransport?.connect(hs.hostIp, hs.tcpPort)
+                        }
                     )
+                } else {
                     lanTransport?.connect(hs.hostIp, hs.tcpPort)
                 }
-            )
-        } else {
-            lanTransport?.connect(hs.hostIp, hs.tcpPort)
-        }
+            }
+        )
+        showNotice("Offline Hotspot", "Joining ${hs.ssid.ifBlank { "host hotspot" }}…", isError = false)
     }
 
     fun handleDeepLink(uri: Uri) {
@@ -1827,9 +1853,14 @@ class NatBeamViewModel(
         cancelAllActiveTransfers()
         trackerSockets.values.forEach { runCatching { it.close(1000, "room change") } }
         trackerSockets.clear()
-        pendingOffers.values.forEach { (pc, _) -> rtcManager.closePeerConnection(pc) }
+        val sessionPcs = sessions.values.mapNotNull { it.pc }.toSet()
+        pendingOffers.values.forEach { (pc, _) ->
+            if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
+        }
         pendingOffers.clear()
-        pendingDirectOfferPc?.let { rtcManager.closePeerConnection(it) }
+        pendingDirectOfferPc?.let { pc ->
+            if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
+        }
         pendingDirectOfferPc = null
         sessions.keys.toList().forEach { closeSession(it) }
         lanDiscovery.stopAll()
@@ -1841,6 +1872,7 @@ class NatBeamViewModel(
     }
 
     override fun onCleared() {
+        roomSetupJob?.cancel()
         TransferForegroundService.onCancelRequested = null
         networkCallback?.let { runCatching { connectivityManager.unregisterNetworkCallback(it) } }
         tearDownTransports()

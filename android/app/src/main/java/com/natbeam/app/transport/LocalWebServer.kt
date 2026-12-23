@@ -11,6 +11,7 @@ import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.security.MessageDigest
@@ -96,10 +97,22 @@ class LocalWebServer(
     fun start(preferredPort: Int = 0): Int {
         stop()
         val server = if (preferredPort > 0) {
-            runCatching { ServerSocket(preferredPort).apply { reuseAddress = true } }
-                .getOrElse { ServerSocket(0).apply { reuseAddress = true } }
+            runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(preferredPort))
+                }
+            }.getOrElse {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(0))
+                }
+            }
         } else {
-            ServerSocket(0).apply { reuseAddress = true }
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(0))
+            }
         }
         serverSocket = server
         acceptJob = scope.launch(Dispatchers.IO) {

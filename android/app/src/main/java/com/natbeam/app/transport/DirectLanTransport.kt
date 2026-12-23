@@ -50,10 +50,22 @@ class DirectLanTransport(
     fun startServer(preferredPort: Int = 0): Int {
         close()
         val server = if (preferredPort > 0) {
-            runCatching { ServerSocket(preferredPort).apply { reuseAddress = true } }
-                .getOrElse { ServerSocket(0).apply { reuseAddress = true } }
+            runCatching {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(preferredPort))
+                }
+            }.getOrElse {
+                ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(0))
+                }
+            }
         } else {
-            ServerSocket(0).apply { reuseAddress = true }
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(0))
+            }
         }
         serverSocket = server
         acceptJob = scope.launch(Dispatchers.IO) {
