@@ -1,0 +1,2166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>NATBeam — Direct Peer-to-Peer File Transfer</title>
+<meta name="description" content="Zero-install encrypted peer-to-peer file sharing with AES-256-GCM, SHA-256 verification, live QR pairing, host approval controls, and offline direct handshake." />
+<meta property="og:title" content="NATBeam — Direct Peer-to-Peer File Transfer" />
+<meta property="og:description" content="Share files directly between devices with end-to-end AES-256-GCM encryption, QR pairing, and host approval controls." />
+<meta property="og:type" content="website" />
+<meta name="theme-color" content="#0d4a7d" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="default" />
+<meta name="apple-mobile-web-app-title" content="NATBeam" />
+<link rel="manifest" href="./manifest.webmanifest" />
+<link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+<link rel="icon" type="image/svg+xml" href="./icon.svg" />
+<style>
+  :root {
+    --bg:#f7f9fc; --card:#ffffff; --subtle:#f1f5f9; --line:#e4e9f0;
+    --ink:#111827; --muted:#475569; --sub:#64748b;
+    --accent:#0d4a7d; --accent-h:#093a63; --accent-soft:#eaf2f8;
+    --ok:#0d7a55; --warn:#b45309; --bad:#b91c1c;
+  }
+  * { box-sizing:border-box; }
+  html, body { overflow-x:hidden; }
+  body { margin:0; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif; background:var(--bg); color:var(--ink); padding:20px 14px 40px; -webkit-font-smoothing:antialiased; }
+  .wrap { max-width:960px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:18px; padding-bottom:14px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  .brand { font-size:19px; font-weight:750; letter-spacing:-0.025em; color:var(--ink); }
+  .subtitle { font-size:12px; color:var(--sub); margin-top:1px; }
+  h2 { margin:0; font-size:14px; font-weight:650; letter-spacing:-0.01em; }
+  .muted { color:var(--muted); font-size:12px; }
+  .sub { color:var(--sub); font-size:12px; }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-variant-numeric:tabular-nums; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; margin-bottom:16px; }
+  .card-head { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; }
+  .grid { display:grid; grid-template-columns:1.5fr 1fr; gap:16px; align-items:start; }
+  @media (max-width:760px){ .grid{ grid-template-columns:1fr; } }
+  input[type=text], textarea { width:100%; border:1px solid var(--line); border-radius:8px; padding:9px 11px; font:12.5px ui-monospace,SFMono-Regular,Consolas,monospace; background:var(--bg); color:var(--ink); outline:none; transition:border-color .15s; }
+  input[type=text]:focus, textarea:focus { border-color:var(--accent); background:#fff; }
+  textarea { resize:vertical; min-height:72px; }
+  button { background:var(--accent); color:#fff; border:1px solid transparent; border-radius:8px; padding:9px 14px; font-weight:600; font-size:13px; cursor:pointer; white-space:nowrap; transition:background .15s,border-color .15s; }
+  button:hover:not(:disabled) { background:var(--accent-h); }
+  button.sec { background:#fff; color:var(--ink); border:1px solid var(--line); }
+  button.sec:hover:not(:disabled) { background:var(--subtle); }
+  button.sm { padding:5px 10px; font-size:12px; border-radius:7px; }
+  button.link { background:transparent; color:var(--muted); border:0; padding:4px 0; font-size:12px; font-weight:500; }
+  button.link:hover:not(:disabled) { color:var(--ink); background:transparent; }
+  button.room-btn { background:var(--bg); color:var(--ink); border:1px solid var(--line); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:17px; font-weight:700; letter-spacing:0.06em; padding:7px 13px; }
+  button.room-btn:hover { background:var(--subtle); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .pair-bar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+  .tracker { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:7px 0; border-bottom:1px solid var(--line); font-size:12px; }
+  .tracker:last-child { border-bottom:0; }
+  .ok { color:var(--ok); font-weight:600; } .warn { color:var(--warn); font-weight:500; } .bad { color:var(--bad); font-weight:500; }
+  .drop { border:1px dashed #cbd5e1; border-radius:10px; padding:28px 18px; text-align:center; background:var(--bg); transition:border-color .15s,background .15s; }
+  .drop.over { border-color:var(--accent); background:var(--accent-soft); }
+  .drop-icon { width:40px; height:40px; border-radius:10px; background:var(--accent-soft); color:var(--accent); display:inline-flex; align-items:center; justify-content:center; margin-bottom:10px; font-size:18px; font-weight:700; }
+  .drop-title { font-size:15px; font-weight:650; color:var(--ink); }
+  .item { padding:11px 0; border-bottom:1px solid var(--line); font-size:13px; }
+  .item:last-child { border-bottom:0; }
+  .bar { height:6px; border-radius:99px; background:#e2e8f0; overflow:hidden; flex:1; }
+  .bar > i { display:block; height:100%; background:var(--accent); border-radius:99px; transition:width .15s ease; }
+  .bar.ok > i { background:var(--ok); }
+  .bar.bad > i { background:var(--bad); }
+  .prog { display:flex; align-items:center; gap:10px; margin-top:7px; }
+  .pct { width:38px; text-align:right; font-size:11px; color:var(--muted); }
+  .meta { color:var(--sub); font-size:11.5px; margin-top:3px; }
+  .peer-card { padding:11px 0; border-bottom:1px solid var(--line); }
+  .peer-card:last-child { border-bottom:0; }
+  .peer-head { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:13px; }
+  .peer-kv { display:flex; justify-content:space-between; gap:8px; font-size:11.5px; color:var(--sub); margin-top:4px; }
+  .peer-kv > span:last-child { color:var(--ink); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; text-align:right; word-break:break-all; }
+  .note-row { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; padding:8px 0; border-bottom:1px solid var(--line); font-size:13px; word-break:break-word; }
+  .note-row:last-child { border-bottom:0; }
+  a.dl { color:var(--accent); font-weight:600; text-decoration:none; }
+  a.dl:hover { text-decoration:underline; }
+  .banner { border-radius:10px; padding:11px 14px; margin-bottom:14px; font-size:12px; line-height:1.45; border:1px solid #f59e0b66; background:#fffbeb; color:#92400e; }
+  .banner strong { color:#78350f; }
+  .banner.info { border-color:#bfdbfe; background:#eff6ff; color:#1e40af; }
+  .banner.info strong { color:#1e3a8a; }
+  .divider { border-top:1px solid var(--line); margin-top:12px; padding-top:12px; }
+  details.panel summary { cursor:pointer; font-size:13px; font-weight:650; color:var(--ink); list-style:none; display:flex; justify-content:space-between; align-items:center; }
+  details.panel summary::-webkit-details-marker { display:none; }
+  details.panel summary::after { content:'+'; color:var(--sub); font-weight:500; font-size:16px; }
+  details.panel[open] summary::after { content:'−'; }
+  details.panel ul { margin:8px 0 0; padding-left:18px; line-height:1.55; font-size:12px; color:var(--muted); }
+  .empty { text-align:center; padding:18px 8px; color:var(--sub); font-size:12.5px; }
+  .count { font-size:12px; color:var(--sub); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-variant-numeric:tabular-nums; }
+  .xbtn { background:transparent; border:0; color:var(--sub); padding:2px 5px; font-size:14px; cursor:pointer; }
+  .xbtn:hover { color:var(--bad); background:transparent; }
+  .qr-bg { position:fixed; inset:0; z-index:99; background:rgba(15,23,42,.48); display:none; align-items:center; justify-content:center; padding:16px; }
+  .qr-card { width:100%; max-width:380px; background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; box-shadow:0 20px 45px rgba(15,23,42,.22); }
+  .qr-box { display:flex; flex-direction:column; align-items:center; justify-content:center; border:1px solid var(--line); border-radius:10px; background:#fff; padding:14px; margin:14px 0; }
+  .qr-box svg { display:block; max-width:100%; height:auto; }
+  .invite-box { border:1px solid #bfdbfe; background:#eff6ff; border-radius:10px; padding:11px 12px; margin-bottom:10px; }
+  button.danger:hover:not(:disabled) { color:var(--bad); border-color:#fecaca; background:#fef2f2; }
+  .xfer-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  .xfer-head > strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="brand">NATBeam</div>
+      <div class="subtitle">Zero-install encrypted peer-to-peer transfer · AES-256-GCM + SHA-256</div>
+    </div>
+    <div class="row" style="gap:10px">
+      <div id="peerBadge" class="mono sub">0 connected</div>
+      <button class="sec sm" id="installAppBtn" style="display:none">Install App</button>
+    </div>
+  </header>
+
+  <div id="jsGuard" class="banner">
+    <strong>JavaScript is required.</strong> Open this HTTPS link in Chrome, Safari, Firefox, or Edge.
+  </div>
+  <div id="offlineBanner" class="banner" style="display:none">
+    <strong>Offline mode.</strong> App shell is cached locally. Connect to Wi-Fi or mobile data to discover peers (or use Direct handshake).
+  </div>
+  <div id="compatBanner" class="banner" style="display:none"></div>
+  <div id="accessBanner" class="banner" style="display:none"></div>
+
+  <div class="card">
+    <div class="sub" style="margin-bottom:8px">
+      <strong>AES-256-GCM</strong> · <span id="sasDisplay" class="mono">Verify: —</span> · <span id="roleDisplay" class="mono">Host</span> · <span id="roomMeta">Key stays inside link fragment</span>
+    </div>
+    <div class="pair-bar">
+      <div class="row">
+        <button id="roomDisplay" class="room-btn" title="Click to copy invite link">—</button>
+        <button id="copyUrl">Copy Link</button>
+        <button class="sec" id="qrPairBtn">QR Code</button>
+      </div>
+      <div class="row">
+        <button class="sec" id="toggleJoin">Join Room</button>
+      </div>
+    </div>
+    <div id="joinPanel" class="divider" style="display:none">
+      <div class="row">
+        <input type="text" id="joinInput" placeholder="Paste invite link or Room Code" style="flex:1; min-width:200px" />
+        <button id="joinBtn">Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div>
+      <div class="card">
+        <div class="drop" id="dropZone">
+          <div class="drop-icon" aria-hidden="true">↑</div>
+          <div class="drop-title" id="dropTitle">Waiting for a verified peer</div>
+          <div class="muted" id="dropLabel" style="margin:4px auto 0; max-width:360px">Share the link or QR Code with your other device to connect automatically.</div>
+          <div class="row" style="justify-content:center; margin-top:14px">
+            <input type="file" id="fileInput" multiple style="display:none" />
+            <button id="pickFiles" disabled>Choose Files</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Transfers</h2>
+          <span id="xferCount" class="count">0</span>
+        </div>
+        <div id="xfers"><div class="empty">Sent and received files appear here with progress, speed, ETA, and SHA-256 verification.</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Shared Clipboard</h2>
+          <span class="sub">E2E encrypted</span>
+        </div>
+        <div class="row">
+          <input type="text" id="noteInput" placeholder="Connect a peer to send text or links…" disabled style="flex:1; min-width:180px" />
+          <button id="sendNote" disabled>Send</button>
+        </div>
+        <div id="notes" style="margin-top:8px"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Connected Peers</h2>
+          <span id="peerCount" class="count">0</span>
+        </div>
+        <div id="peers" class="muted">No verified peer connected yet. Identity details appear only after key verification.</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2>Discovery Trackers</h2>
+            <div id="trackerSummary" class="sub mono" style="margin-top:2px">Syncing live list · key never shared</div>
+          </div>
+          <button class="sec sm" id="reannounce">Retry</button>
+        </div>
+        <div id="trackers">
+          <div class="tracker"><span class="mono" style="overflow:hidden;text-overflow:ellipsis">tracker.openwebtorrent.com</span><span class="muted">ready</span></div>
+          <div class="tracker"><span class="mono" style="overflow:hidden;text-overflow:ellipsis">tracker.webtorrent.dev</span><span class="muted">ready</span></div>
+          <div class="tracker"><span class="mono" style="overflow:hidden;text-overflow:ellipsis">tracker.novage.com.ua</span><span class="muted">ready</span></div>
+        </div>
+        <div style="margin-top:10px">
+          <button class="link" id="toggleManageTrackers">Manage trackers ▾</button>
+        </div>
+        <div id="manageTrackersPanel" class="divider" style="display:none">
+          <div class="row" style="justify-content:space-between; margin-bottom:10px">
+            <span id="feedStatus" class="sub">Auto-syncs every 6 h</span>
+            <button class="sec sm" id="refreshFeed">Update list</button>
+          </div>
+          <div class="row">
+            <input type="text" id="customTrackerInput" placeholder="wss://your-tracker.example/announce" style="flex:1; min-width:160px" />
+            <button class="sec sm" id="addTrackerBtn">Add</button>
+          </div>
+          <div id="trackerErr" class="bad" style="font-size:11.5px; margin-top:6px; display:none"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <details class="panel">
+          <summary>Direct handshake (if trackers are blocked)</summary>
+          <div class="muted" style="margin-top:8px">Connect without any tracker by trading a compressed Offer/Answer code over chat, email, or SMS. Uses the exact same AES-256-GCM encryption.</div>
+          <div class="row" style="margin-top:10px">
+            <button class="sec sm" id="genOfferBtn">1. Create Offer</button>
+            <button class="sec sm" id="copySignalBtn" style="display:none">Copy Code</button>
+            <button class="sec sm" id="qrSignalBtn" style="display:none">QR Code</button>
+          </div>
+          <textarea id="signalOut" readonly placeholder="Generated Offer or Answer code appears here…" style="margin-top:8px; display:none"></textarea>
+          <div class="divider">
+            <textarea id="signalIn" placeholder="Paste remote Offer (NB1:...) or Answer (NB2:...) code here…"></textarea>
+            <div class="row" style="margin-top:8px">
+              <button class="sec sm" id="applySignalBtn">Apply Code</button>
+              <span id="signalStatus" class="sub"></span>
+            </div>
+          </div>
+        </details>
+      </div>
+
+      <div class="card">
+        <details class="panel">
+          <summary>Compatibility &amp; network guide</summary>
+          <ul>
+            <li><strong>Same Wi-Fi / LAN:</strong> WebRTC automatically selects direct local network candidates for unhindered router-speed transfers (no internet hair-pinning).</li>
+            <li><strong>Strict 5G ↔ 5G (dual CGNAT):</strong> Browser-only pages cannot bypass dual-symmetric IPv4 CGNAT without a relay/TURN server. Switch one device to Wi-Fi or enable IPv6.</li>
+            <li><strong>Memory &amp; auto-save:</strong> Received files buffer in browser RAM until verified, then trigger an automatic download. Keep the tab open until saving finishes.</li>
+            <li><strong>Mobile tabs:</strong> Keep the screen on and the browser tab active during large transfers so the OS does not throttle WebRTC.</li>
+          </ul>
+        </details>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="qrOverlay" class="qr-bg" role="dialog" aria-modal="true" aria-labelledby="qrTitle">
+  <div class="qr-card">
+    <div class="card-head" style="margin-bottom:4px">
+      <div>
+        <h2 id="qrTitle" style="font-size:16px">Scan to pair</h2>
+        <div id="qrSub" class="sub" style="margin-top:2px"></div>
+      </div>
+      <button class="xbtn" id="qrClose" aria-label="Close QR dialog" style="font-size:18px">✕</button>
+    </div>
+    <div class="qr-box">
+      <div id="qrSvgWrap"></div>
+      <div id="qrSas" class="mono sub" style="margin-top:10px; font-size:11px; text-align:center"></div>
+    </div>
+    <div class="row">
+      <button id="qrCopyBtn" style="flex:1">Copy Invite Link</button>
+    </div>
+  </div>
+</div>
+
+<script>
+
+var __nbPureCrypto = (function () {
+  function rotl(n, b) { return ((n << b) | (n >>> (32 - b))) >>> 0; }
+  function rotr(n, b) { return ((n >>> b) | (n << (32 - b))) >>> 0; }
+
+  function sha1Bytes(input) {
+    var bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    var len = bytes.length;
+    var bitLen = len * 8;
+    var padLen = ((len + 9 + 63) & ~63);
+    var buf = new Uint8Array(padLen);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    var dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+    var h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+    var w = new Uint32Array(80);
+    for (var i = 0; i < padLen; i += 64) {
+      for (var t = 0; t < 16; t++) w[t] = dv.getUint32(i + t * 4, false);
+      for (var t = 16; t < 80; t++) w[t] = rotl(w[t - 3] ^ w[t - 8] ^ w[t - 14] ^ w[t - 16], 1);
+      var a = h0, b = h1, c = h2, d = h3, e = h4;
+      for (var t = 0; t < 80; t++) {
+        var f, k;
+        if (t < 20) { f = (b & c) | ((~b) & d); k = 0x5a827999; }
+        else if (t < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+        else if (t < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+        else { f = b ^ c ^ d; k = 0xca62c1d6; }
+        var temp = (rotl(a, 5) + f + e + k + w[t]) >>> 0;
+        e = d; d = c; c = rotl(b, 30); b = a; a = temp;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+    }
+    var out = new Uint8Array(20);
+    var odv = new DataView(out.buffer);
+    odv.setUint32(0, h0, false); odv.setUint32(4, h1, false); odv.setUint32(8, h2, false); odv.setUint32(12, h3, false); odv.setUint32(16, h4, false);
+    return out;
+  }
+
+  var SHA256_K = new Uint32Array([
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+  ]);
+
+  function sha256Bytes(input) {
+    var bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    var len = bytes.length;
+    var bitLen = len * 8;
+    var padLen = ((len + 9 + 63) & ~63);
+    var buf = new Uint8Array(padLen);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    var dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+    var h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    var h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    var w = new Uint32Array(64);
+    for (var i = 0; i < padLen; i += 64) {
+      for (var t = 0; t < 16; t++) w[t] = dv.getUint32(i + t * 4, false);
+      for (var t = 16; t < 64; t++) {
+        var s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+        var s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;
+      }
+      var a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (var t = 0; t < 64; t++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ ((~e) & g);
+        var t1 = (h + S1 + ch + SHA256_K[t] + w[t]) >>> 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    var out = new Uint8Array(32);
+    var odv = new DataView(out.buffer);
+    odv.setUint32(0, h0, false); odv.setUint32(4, h1, false); odv.setUint32(8, h2, false); odv.setUint32(12, h3, false);
+    odv.setUint32(16, h4, false); odv.setUint32(20, h5, false); odv.setUint32(24, h6, false); odv.setUint32(28, h7, false);
+    return out;
+  }
+
+  // Runtime-generated FIPS 197 AES S-box via GF(2^8) inverse (poly 0x11b)
+  var SBOX = new Uint8Array(256);
+  (function () {
+    var p = 1, q = 1;
+    do {
+      p = p ^ (p << 1) ^ (p & 0x80 ? 0x1b : 0);
+      p &= 0xff;
+      q ^= q << 1; q ^= q << 2; q ^= q << 4;
+      q ^= q & 0x80 ? 0x09 : 0;
+      q &= 0xff;
+      var x = q ^ ((q << 1) | (q >>> 7)) ^ ((q << 2) | (q >>> 6)) ^ ((q << 3) | (q >>> 5)) ^ ((q << 4) | (q >>> 4));
+      SBOX[p] = (x ^ 0x63) & 0xff;
+    } while (p !== 1);
+    SBOX[0] = 0x63;
+  })();
+
+  function xtime(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
+
+  function expandAes256Key(key) {
+    if (key.length !== 32) throw new Error('AES-256 key must be 32 bytes');
+    var rk = new Uint8Array(240);
+    rk.set(key);
+    var rcon = 1;
+    var i = 32;
+    while (i < 240) {
+      var t0 = rk[i - 4], t1 = rk[i - 3], t2 = rk[i - 2], t3 = rk[i - 1];
+      if (i % 32 === 0) {
+        var tmp = t0;
+        t0 = SBOX[t1] ^ rcon; t1 = SBOX[t2]; t2 = SBOX[t3]; t3 = SBOX[tmp];
+        rcon = xtime(rcon);
+      } else if (i % 32 === 16) {
+        t0 = SBOX[t0]; t1 = SBOX[t1]; t2 = SBOX[t2]; t3 = SBOX[t3];
+      }
+      rk[i] = rk[i - 32] ^ t0; rk[i + 1] = rk[i - 31] ^ t1;
+      rk[i + 2] = rk[i - 30] ^ t2; rk[i + 3] = rk[i - 29] ^ t3;
+      i += 4;
+    }
+    return rk;
+  }
+
+  function aes256EncryptBlock(rk, input, out) {
+    var s = new Uint8Array(16);
+    for (var i = 0; i < 16; i++) s[i] = input[i] ^ rk[i];
+    for (var r = 1; r <= 14; r++) {
+      var t;
+      for (var i = 0; i < 16; i++) s[i] = SBOX[s[i]];
+      // ShiftRows
+      t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+      t = s[2]; s[2] = s[10]; s[10] = t; t = s[6]; s[6] = s[14]; s[14] = t;
+      t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+      if (r < 14) {
+        for (var c = 0; c < 16; c += 4) {
+          var a0 = s[c], a1 = s[c + 1], a2 = s[c + 2], a3 = s[c + 3];
+          var xr = a0 ^ a1 ^ a2 ^ a3;
+          s[c] = a0 ^ xr ^ xtime(a0 ^ a1);
+          s[c + 1] = a1 ^ xr ^ xtime(a1 ^ a2);
+          s[c + 2] = a2 ^ xr ^ xtime(a2 ^ a3);
+          s[c + 3] = a3 ^ xr ^ xtime(a3 ^ a0);
+        }
+      }
+      var off = r * 16;
+      for (var i = 0; i < 16; i++) s[i] ^= rk[off + i];
+    }
+    out.set(s);
+  }
+
+  // GF(2^128) multiply for GHASH (poly x^128 + x^7 + x^2 + x + 1, reflected 0xe1)
+  function ghashMul(x, h) {
+    var z = new Uint8Array(16);
+    var v = new Uint8Array(h);
+    for (var i = 0; i < 16; i++) {
+      var byte = x[i];
+      for (var b = 7; b >= 0; b--) {
+        if ((byte >>> b) & 1) {
+          for (var j = 0; j < 16; j++) z[j] ^= v[j];
+        }
+        var lsb = v[15] & 1;
+        for (var j = 15; j > 0; j--) v[j] = (v[j] >>> 1) | ((v[j - 1] & 1) << 7);
+        v[0] = v[0] >>> 1;
+        if (lsb) v[0] ^= 0xe1;
+      }
+    }
+    return z;
+  }
+
+  function ghash(h, ct) {
+    var y = new Uint8Array(16);
+    var block = new Uint8Array(16);
+    for (var i = 0; i < ct.length; i += 16) {
+      block.fill(0);
+      var end = Math.min(ct.length, i + 16);
+      block.set(ct.subarray(i, end));
+      for (var j = 0; j < 16; j++) y[j] ^= block[j];
+      y = ghashMul(y, h);
+    }
+    // Length block: [len(AAD)=0 bits (64b) || len(CT) bits (64b)]
+    block.fill(0);
+    var bitLen = ct.length * 8;
+    var dv = new DataView(block.buffer);
+    dv.setUint32(8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(12, bitLen >>> 0, false);
+    for (var j = 0; j < 16; j++) y[j] ^= block[j];
+    return ghashMul(y, h);
+  }
+
+  function gctr(rk, icb, data) {
+    var out = new Uint8Array(data.length);
+    var ctr = new Uint8Array(icb);
+    var ks = new Uint8Array(16);
+    var dv = new DataView(ctr.buffer);
+    for (var i = 0; i < data.length; i += 16) {
+      aes256EncryptBlock(rk, ctr, ks);
+      var end = Math.min(data.length, i + 16);
+      for (var j = i; j < end; j++) out[j] = data[j] ^ ks[j - i];
+      dv.setUint32(12, (dv.getUint32(12, false) + 1) >>> 0, false);
+    }
+    return out;
+  }
+
+  function aes256GcmEncrypt(keyBytes, iv, plaintext) {
+    if (iv.length !== 12) throw new Error('IV must be 12 bytes');
+    var rk = expandAes256Key(keyBytes);
+    var h = new Uint8Array(16);
+    aes256EncryptBlock(rk, new Uint8Array(16), h);
+    var j0 = new Uint8Array(16);
+    j0.set(iv);
+    j0[15] = 1;
+    var inc = new Uint8Array(j0);
+    new DataView(inc.buffer).setUint32(12, 2, false);
+    var ct = gctr(rk, inc, plaintext);
+    var s = ghash(h, ct);
+    var tag = gctr(rk, j0, s);
+    var out = new Uint8Array(ct.length + 16);
+    out.set(ct, 0);
+    out.set(tag, ct.length);
+    return out;
+  }
+
+  function aes256GcmDecrypt(keyBytes, iv, ctWithTag) {
+    if (iv.length !== 12) throw new Error('IV must be 12 bytes');
+    if (ctWithTag.length < 16) throw new Error('Ciphertext too short');
+    var rk = expandAes256Key(keyBytes);
+    var h = new Uint8Array(16);
+    aes256EncryptBlock(rk, new Uint8Array(16), h);
+    var j0 = new Uint8Array(16);
+    j0.set(iv);
+    j0[15] = 1;
+    var ct = ctWithTag.subarray(0, ctWithTag.length - 16);
+    var tag = ctWithTag.subarray(ctWithTag.length - 16);
+    var s = ghash(h, ct);
+    var expected = gctr(rk, j0, s);
+    var diff = 0;
+    for (var i = 0; i < 16; i++) diff |= (tag[i] ^ expected[i]);
+    if (diff !== 0) throw new Error('AES-GCM authentication failed');
+    var inc = new Uint8Array(j0);
+    new DataView(inc.buffer).setUint32(12, 2, false);
+    return gctr(rk, inc, ct);
+  }
+
+  return { sha1Bytes: sha1Bytes, sha256Bytes: sha256Bytes, aes256GcmEncrypt: aes256GcmEncrypt, aes256GcmDecrypt: aes256GcmDecrypt };
+})();
+
+function miniQrSvg(text, px) {
+  const bytes = new TextEncoder().encode(String(text || ''));
+  const DATA_CW = [19,34,55,80,108,136,156,194,232,274,324,370,428,461,523,589,647,721,795,861,932,1006,1094,1174,1276,1370];
+  const EC_CW = [7,10,15,20,26,36,40,48,60,72,80,96,104,120,132,144,168,180,196,224,224,252,270,300,312,336];
+  const BLOCKS = [1,1,1,1,1,2,2,2,2,4,4,4,4,4,6,6,6,6,7,8,8,9,9,10,12,12];
+  let ver = 0;
+  for (let v = 1; v <= DATA_CW.length; v++) {
+    const hdr = v < 10 ? 2 : 3;
+    if (bytes.length + hdr <= DATA_CW[v - 1]) { ver = v; break; }
+  }
+  if (!ver) return null;
+  const totalData = DATA_CW[ver - 1], ecTotal = EC_CW[ver - 1], numBlocks = BLOCKS[ver - 1];
+  const ecPerBlock = ecTotal / numBlocks;
+  const size = 17 + 4 * ver;
+
+  // GF(256) exp/log tables with primitive polynomial 0x11d
+  const EXP = new Uint8Array(512), LOG = new Uint8Array(256);
+  let x = 1;
+  for (let i = 0; i < 255; i++) {
+    EXP[i] = x; LOG[x] = i;
+    x <<= 1; if (x & 256) x ^= 0x11d;
+  }
+  for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+  const gfMul = (a, b) => (a === 0 || b === 0) ? 0 : EXP[LOG[a] + LOG[b]];
+  const rsGen = (deg) => {
+    let p = [1];
+    for (let i = 0; i < deg; i++) {
+      const q = [1, EXP[i]], r = new Array(p.length + 1).fill(0);
+      for (let j = 0; j < p.length; j++) for (let k = 0; k < q.length; k++) r[j + k] ^= gfMul(p[j], q[k]);
+      p = r;
+    }
+    return p;
+  };
+  const rsEnc = (data, deg) => {
+    const gen = rsGen(deg), rem = new Uint8Array(deg);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ rem[0];
+      rem.copyWithin(0, 1); rem[deg - 1] = 0;
+      if (factor) for (let j = 0; j < deg; j++) rem[j] ^= gfMul(gen[j + 1], factor);
+    }
+    return rem;
+  };
+
+  // Encode byte-mode bitstream + pad codewords
+  const bits = [];
+  const push = (val, len) => { for (let i = len - 1; i >= 0; i--) bits.push((val >>> i) & 1); };
+  push(4, 4); // byte mode
+  push(bytes.length, ver < 10 ? 8 : 16);
+  for (let i = 0; i < bytes.length; i++) push(bytes[i], 8);
+  const maxBits = totalData * 8;
+  for (let i = 0; i < 4 && bits.length < maxBits; i++) bits.push(0);
+  while (bits.length % 8) bits.push(0);
+  const cw = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let b = 0; for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+    cw.push(b);
+  }
+  let pad = 0;
+  while (cw.length < totalData) { cw.push(pad % 2 === 0 ? 0xec : 0x11); pad++; }
+
+  // Split into RS blocks & interleave
+  const shortLen = Math.floor(totalData / numBlocks);
+  const numShort = numBlocks - (totalData % numBlocks);
+  const dBlocks = [], eBlocks = [];
+  let off = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const len = shortLen + (b < numShort ? 0 : 1);
+    const slice = cw.slice(off, off + len); off += len;
+    dBlocks.push(slice);
+    eBlocks.push(rsEnc(slice, ecPerBlock));
+  }
+  const finalCw = [];
+  const maxDataLen = shortLen + (numShort < numBlocks ? 1 : 0);
+  for (let i = 0; i < maxDataLen; i++) for (let b = 0; b < numBlocks; b++) if (i < dBlocks[b].length) finalCw.push(dBlocks[b][i]);
+  for (let i = 0; i < ecPerBlock; i++) for (let b = 0; b < numBlocks; b++) finalCw.push(eBlocks[b][i]);
+
+  // Alignment pattern positions
+  const alignCoords = (v) => {
+    if (v === 1) return [];
+    const n = Math.floor(v / 7) + 2;
+    const step = v === 32 ? 26 : Math.ceil((size - 13) / (n * 2 - 2)) * 2;
+    const res = [6];
+    for (let p = size - 7; res.length < n; p -= step) res.splice(1, 0, p);
+    return res;
+  };
+
+  // Matrix setup: val = 0/1, isFunc = reserved
+  const mod = new Uint8Array(size * size);
+  const fn = new Uint8Array(size * size);
+  const setF = (r, c, v) => { if (r >= 0 && r < size && c >= 0 && c < size) { mod[r * size + c] = v ? 1 : 0; fn[r * size + c] = 1; } };
+  const drawFinder = (r0, c0) => {
+    for (let dr = -1; dr <= 7; dr++) for (let dc = -1; dc <= 7; dc++) {
+      const r = r0 + dr, c = c0 + dc;
+      if (r < 0 || r >= size || c < 0 || c >= size) continue;
+      const inB = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+      const dark = inB && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+      setF(r, c, dark ? 1 : 0);
+    }
+  };
+  drawFinder(0, 0); drawFinder(0, size - 7); drawFinder(size - 7, 0);
+  for (let i = 8; i < size - 8; i++) { setF(6, i, i % 2 === 0 ? 1 : 0); setF(i, 6, i % 2 === 0 ? 1 : 0); }
+  const ac = alignCoords(ver);
+  for (let i = 0; i < ac.length; i++) for (let j = 0; j < ac.length; j++) {
+    if ((i === 0 && j === 0) || (i === 0 && j === ac.length - 1) || (i === ac.length - 1 && j === 0)) continue;
+    const r0 = ac[i], c0 = ac[j];
+    for (let dr = -2; dr <= 2; dr++) for (let dc = -2; dc <= 2; dc++) {
+      const dark = Math.max(Math.abs(dr), Math.abs(dc)) !== 1;
+      setF(r0 + dr, c0 + dc, dark ? 1 : 0);
+    }
+  }
+  // Reserve format & version areas
+  for (let i = 0; i < 9; i++) { if (i !== 6) { setF(8, i, 0); setF(i, 8, 0); } }
+  for (let i = 0; i < 8; i++) { setF(8, size - 1 - i, 0); setF(size - 1 - i, 8, 0); }
+  setF(size - 8, 8, 1);
+  if (ver >= 7) {
+    let rem = ver;
+    for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    const vb = (ver << 12) | rem;
+    for (let i = 0; i < 18; i++) {
+      const bit = (vb >>> i) & 1, a = size - 11 + (i % 3), b = Math.floor(i / 3);
+      setF(a, b, bit); setF(b, a, bit);
+    }
+  }
+
+  // Place data bits in zigzag
+  let bi = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const c = right - j;
+        const up = ((right + 1) & 2) === 0;
+        const r = up ? size - 1 - vert : vert;
+        if (!fn[r * size + c] && bi < finalCw.length * 8) {
+          mod[r * size + c] = (finalCw[bi >>> 3] >>> (7 - (bi & 7))) & 1;
+          bi++;
+        }
+      }
+    }
+  }
+
+  const maskBit = (m, r, c) => {
+    switch (m) {
+      case 0: return (r + c) % 2 === 0;
+      case 1: return r % 2 === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5: return ((r * c) % 2) + ((r * c) % 3) === 0;
+      case 6: return (((r * c) % 2) + ((r * c) % 3)) % 2 === 0;
+      default: return (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
+    }
+  };
+  const drawFormat = (arr, m) => {
+    // EC level L = 01 (bits 01 << 3 | mask)
+    const d = (1 << 3) | m;
+    let rem = d;
+    for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+    const fb = ((d << 10) | rem) ^ 0x5412;
+    for (let i = 0; i <= 5; i++) arr[8 * size + i] = (fb >>> (14 - i)) & 1;
+    arr[8 * size + 7] = (fb >>> 8) & 1;
+    arr[8 * size + 8] = (fb >>> 7) & 1;
+    arr[7 * size + 8] = (fb >>> 6) & 1;
+    for (let i = 9; i < 15; i++) arr[(14 - i) * size + 8] = (fb >>> (14 - i)) & 1;
+    for (let i = 0; i < 8; i++) arr[8 * size + (size - 1 - i)] = (fb >>> i) & 1;
+    for (let i = 0; i < 7; i++) arr[(size - 1 - i) * size + 8] = (fb >>> (14 - i)) & 1;
+  };
+  const penalty = (arr) => {
+    let score = 0;
+    for (let r = 0; r < size; r++) {
+      let run = 1, last = arr[r * size];
+      for (let c = 1; c < size; c++) {
+        const v = arr[r * size + c];
+        if (v === last) { run++; if (run === 5) score += 3; else if (run > 5) score += 1; }
+        else { last = v; run = 1; }
+      }
+    }
+    for (let c = 0; c < size; c++) {
+      let run = 1, last = arr[c];
+      for (let r = 1; r < size; r++) {
+        const v = arr[r * size + c];
+        if (v === last) { run++; if (run === 5) score += 3; else if (run > 5) score += 1; }
+        else { last = v; run = 1; }
+      }
+    }
+    for (let r = 0; r < size - 1; r++) for (let c = 0; c < size - 1; c++) {
+      const s = arr[r * size + c] + arr[r * size + c + 1] + arr[(r + 1) * size + c] + arr[(r + 1) * size + c + 1];
+      if (s === 0 || s === 4) score += 3;
+    }
+    return score;
+  };
+
+  let best = null, bestScore = Infinity;
+  for (let m = 0; m < 8; m++) {
+    const arr = mod.slice();
+    for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) {
+      if (!fn[r * size + c] && maskBit(m, r, c)) arr[r * size + c] ^= 1;
+    }
+    drawFormat(arr, m);
+    const sc = penalty(arr);
+    if (sc < bestScore) { bestScore = sc; best = arr; }
+  }
+
+  const q = 3, vbSize = size + q * 2;
+  let d = '';
+  for (let r = 0; r < size; r++) {
+    let c = 0;
+    while (c < size) {
+      if (!best[r * size + c]) { c++; continue; }
+      const s = c;
+      while (c < size && best[r * size + c]) c++;
+      d += 'M' + (s + q) + ',' + (r + q) + 'h' + (c - s) + 'v1h-' + (c - s) + 'z';
+    }
+  }
+  const dim = px || 240;
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + vbSize + ' ' + vbSize + '" width="' + dim + '" height="' + dim + '" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect width="100%" height="100%" fill="#fff"/><path d="' + d + '" fill="#0f172a"/></svg>';
+}
+const DEFAULT_TRACKERS = [
+  'wss://tracker.openwebtorrent.com',
+  'wss://tracker.webtorrent.dev',
+  'wss://tracker.novage.com.ua'
+];
+const FEED_URL = 'https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_ws.txt';
+let TRACKERS = DEFAULT_TRACKERS.slice();
+function canonWss(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'wss:') return null;
+    const p = u.port && u.port !== '443' ? ':' + u.port : '';
+    const path = u.pathname === '/' ? '' : u.pathname.replace(/\/+$/, '');
+    return 'wss://' + u.hostname.toLowerCase() + p + path + u.search;
+  } catch { return null; }
+}
+let customTrackers = [];
+try {
+  const c = JSON.parse(localStorage.getItem('natbeam_p_custom') || '[]');
+  if (Array.isArray(c)) customTrackers = c.map(canonWss).filter(Boolean);
+} catch {}
+let feedUrls = [];
+let feedUpdatedAt = 0;
+function mergeTrackers(remote) {
+  const seen = new Set(), out = [];
+  for (const list of [customTrackers, remote || [], DEFAULT_TRACKERS]) {
+    for (const item of list) {
+      const c = canonWss(item);
+      if (!c || seen.has(c)) continue;
+      seen.add(c); out.push(c);
+      if (out.length >= 5) return out;
+    }
+  }
+  return out;
+}
+try {
+  const saved = JSON.parse(localStorage.getItem('natbeam_p_feed') || 'null');
+  if (saved && Array.isArray(saved.urls) && saved.urls.length) {
+    feedUrls = saved.urls; feedUpdatedAt = Number(saved.ts || 0);
+    TRACKERS = mergeTrackers(feedUrls);
+  }
+} catch {}
+function updateFeedLabel() {
+  const el = $('feedStatus');
+  if (!el) return;
+  if (feedUpdatedAt > 0) {
+    const t = new Date(feedUpdatedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' });
+    el.textContent = 'Live list synced ' + t;
+  } else {
+    el.textContent = 'Auto-syncs every 6 h';
+  }
+}
+async function syncLiveTrackers(force) {
+  if (!force && feedUpdatedAt > 0 && Date.now() - feedUpdatedAt < 6 * 3600 * 1000) {
+    updateFeedLabel(); return false;
+  }
+  try {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 4000);
+    const res = await fetch(FEED_URL, { signal: ac.signal, cache: 'no-store' });
+    clearTimeout(t);
+    if (!res.ok) return false;
+    const urls = (await res.text()).split(/\r?\n/).map(canonWss).filter(Boolean);
+    if (!urls.length) return false;
+    feedUrls = urls; feedUpdatedAt = Date.now();
+    TRACKERS = mergeTrackers(feedUrls);
+    try { localStorage.setItem('natbeam_p_feed', JSON.stringify({ ts: feedUpdatedAt, urls })); } catch {}
+    updateFeedLabel();
+    renderTrackers();
+    return true;
+  } catch { return false; }
+}
+const ICE = [
+  { urls:'stun:stun.l.google.com:19302' },
+  { urls:'stun:stun1.l.google.com:19302' },
+  { urls:'stun:stun.cloudflare.com:3478' }
+];
+const RTC_CFG = { iceServers: ICE, iceCandidatePoolSize: 4 };
+const yieldTick = (() => {
+  if (typeof MessageChannel !== 'undefined') {
+    const ch = new MessageChannel();
+    const q = [];
+    ch.port1.onmessage = () => { const fn = q.shift(); if (fn) fn(); };
+    return () => new Promise(res => { q.push(res); ch.port2.postMessage(null); });
+  }
+  return () => new Promise(res => setTimeout(res, 0));
+})();
+async function waitBufferLow(dc, lowWater, sendState) {
+  while (!sendState.cancelled && dc.readyState === 'open' && dc.bufferedAmount > lowWater) {
+    await new Promise(res => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          if (typeof dc.removeEventListener === 'function') {
+            dc.removeEventListener('bufferedamountlow', finish);
+            dc.removeEventListener('close', finish);
+          }
+        } catch {}
+        res();
+      };
+      const timer = setTimeout(finish, 30);
+      try {
+        if (typeof dc.addEventListener === 'function') {
+          dc.addEventListener('bufferedamountlow', finish);
+          dc.addEventListener('close', finish);
+        }
+      } catch {}
+    });
+  }
+}
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const b64u = u => { let s=''; for (let i=0;i<u.length;i++) s+=String.fromCharCode(u[i]); return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,''); };
+const ub64u = s => { const p=s.replace(/-/g,'+').replace(/_/g,'/')+'==='.slice((s.length+3)%4); const b=atob(p); const u=new Uint8Array(b.length); for(let i=0;i<b.length;i++) u[i]=b.charCodeAt(i); return u; };
+const toBin = u => { let s=''; for (let i=0;i<u.length;i++) s+=String.fromCharCode(u[i]); return s; };
+
+function showBanner(html, kind) {
+  const el = $('compatBanner');
+  if (!el) return;
+  el.className = 'banner' + (kind === 'info' ? ' info' : '');
+  el.innerHTML = html;
+  el.style.display = 'block';
+}
+function hideBanner() {
+  const el = $('compatBanner');
+  if (el) el.style.display = 'none';
+}
+function hideJsGuard() {
+  const g = $('jsGuard');
+  if (g) g.style.display = 'none';
+}
+function hasSubtleCrypto() {
+  return Boolean(window.crypto && window.crypto.subtle && typeof window.crypto.subtle.importKey === 'function');
+}
+function randBytes(len) {
+  if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') {
+    throw new Error('Secure random generator (crypto.getRandomValues) is unavailable in this browser.');
+  }
+  const out = new Uint8Array(len);
+  window.crypto.getRandomValues(out);
+  return out;
+}
+function fmtBytes(n) {
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  const u = ['B','KB','MB','GB']; let i = 0, v = n;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (i === 0 ? v.toFixed(0) : v.toFixed(v >= 100 ? 0 : 1)) + ' ' + u[i];
+}
+function fmtSpeed(bps) {
+  return (!Number.isFinite(bps) || bps <= 0) ? '0 B/s' : fmtBytes(bps) + '/s';
+}
+function fmtEta(rem, bps) {
+  if (!Number.isFinite(bps) || bps <= 0 || rem <= 0) return '—';
+  const s = Math.ceil(rem / bps);
+  if (s < 60) return s + 's';
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + 'm ' + (s % 60) + 's';
+  return Math.floor(m / 60) + 'h ' + (m % 60) + 'm';
+}
+function sanitizeName(name) {
+  return String(name || 'file.bin').replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').trim().slice(0, 180) || 'file.bin';
+}
+function detectClient() {
+  const ua = navigator.userAgent || '';
+  const lo = ua.toLowerCase();
+  const deviceType = /ipad|tablet|playbook|silk/.test(lo) ? 'tablet' : /mobi|android|iphone|ipod/.test(lo) ? 'mobile' : 'desktop';
+  const os = /Windows/i.test(ua) ? 'Windows' : /iPhone|iPad|iPod/i.test(ua) ? 'iOS' : /Android/i.test(ua) ? 'Android' : /Mac OS X/i.test(ua) ? 'macOS' : /Linux/i.test(ua) ? 'Linux' : 'Unknown OS';
+  const browser = /Edg\//i.test(ua) ? 'Edge' : /Firefox\//i.test(ua) ? 'Firefox' : /Chrome\//i.test(ua) ? 'Chrome' : /Safari\//i.test(ua) ? 'Safari' : 'Browser';
+  return { deviceType, os, browser };
+}
+const SAS_WORDS = [
+  'amber','anchor','arch','atlas','badge','beacon','birch','bridge',
+  'canyon','cedar','cinder','cobalt','comet','compass','copper','coral',
+  'crane','crest','drift','ember','falcon','fjord','flint','frost',
+  'glacier','granite','harbor','hawk','horizon','ivory','juniper','keel',
+  'lantern','larch','ledge','lichen','linden','maple','marble','meadow',
+  'mesa','north','oak','ochre','orbit','osprey','pebble','pine',
+  'plume','prism','quartz','raven','ridge','river','sable','sage',
+  'signal','slate','sparrow','spire','spruce','stone','summit','timber'
+];
+function genUuid() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+  const b = randBytes(16);
+  b[6] = (b[6] & 0x0f) | 0x40;
+  b[8] = (b[8] & 0x3f) | 0x80;
+  const h = Array.from(b, x => x.toString(16).padStart(2,'0')).join('');
+  return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
+}
+async function copyText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try { await navigator.clipboard.writeText(text); return true; } catch {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+const ALPH = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+function genRoom() {
+  const b = randBytes(8);
+  let s = ''; for (let i=0;i<8;i++) { s += ALPH[b[i]%ALPH.length]; if (i===3) s+='-'; }
+  return s;
+}
+function genPeerId() {
+  const c='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  const b=randBytes(12);
+  let s='-NB0001-'; for (let i=0;i<b.length;i++) s+=c[b[i]%c.length]; return s;
+}
+const useNativeCrypto = hasSubtleCrypto();
+
+async function deriveInfoHash(code) {
+  const data = new TextEncoder().encode('natbeam-wt-discovery-v1:' + code.trim().toUpperCase());
+  if (useNativeCrypto) {
+    return toBin(new Uint8Array(await window.crypto.subtle.digest('SHA-1', data)));
+  }
+  return toBin(__nbPureCrypto.sha1Bytes(data));
+}
+async function sha256Hex(buf) {
+  const u = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const digest = useNativeCrypto
+    ? new Uint8Array(await window.crypto.subtle.digest('SHA-256', u))
+    : __nbPureCrypto.sha256Bytes(u);
+  return Array.from(digest, b => b.toString(16).padStart(2,'0')).join('');
+}
+async function aesEncryptRaw(iv, plainBytes) {
+  if (useNativeCrypto && aesKey) {
+    return new Uint8Array(await window.crypto.subtle.encrypt({name:'AES-GCM', iv}, aesKey, plainBytes));
+  }
+  return __nbPureCrypto.aes256GcmEncrypt(aesKeyBytes, iv, plainBytes);
+}
+async function aesDecryptRaw(iv, ctWithTag) {
+  if (useNativeCrypto && aesKey) {
+    return new Uint8Array(await window.crypto.subtle.decrypt({name:'AES-GCM', iv}, aesKey, ctWithTag));
+  }
+  return __nbPureCrypto.aes256GcmDecrypt(aesKeyBytes, iv, ctWithTag);
+}
+
+async function computeSasWords(r, kRaw) {
+  const data = new TextEncoder().encode('NATBeam-SAS-v1:' + r + ':' + kRaw);
+  const digest = useNativeCrypto
+    ? new Uint8Array(await window.crypto.subtle.digest('SHA-256', data))
+    : __nbPureCrypto.sha256Bytes(data);
+  return [
+    SAS_WORDS[digest[0] % SAS_WORDS.length],
+    SAS_WORDS[digest[1] % SAS_WORDS.length],
+    SAS_WORDS[digest[2] % SAS_WORDS.length],
+    SAS_WORDS[digest[3] % SAS_WORDS.length]
+  ];
+}
+
+const selfClient = detectClient();
+let room = '', keyRaw = '', aesKey = null, aesKeyBytes = null, myId = genPeerId(), myInstanceId = genUuid();
+let isHost = true, roomCreatedAt = Date.now();
+let guestBlockedReason = ''; // '' | 'declined' | 'kicked'
+let myDeviceName = selfClient.os === 'Android' ? 'Android Phone' : selfClient.os === 'iOS' ? 'iOS Device' : selfClient.os + ' PC';
+let swarmGen = 0;
+let sockets = [], pendingOffers = new Map(), peers = new Map(), trackerState = new Map(), trackerLatency = new Map();
+let incoming = new Map(), activeSends = new Map(), xferMeta = new Map();
+
+function pathLabel(ct) {
+  const t = String(ct || '').toLowerCase();
+  if (t === 'host') return 'Local network (LAN)';
+  if (t === 'srflx') return 'Direct NAT (STUN)';
+  if (t === 'prflx') return 'Peer-reflexive NAT';
+  if (t === 'relay') return 'Relay fallback';
+  return 'Direct P2P';
+}
+let wakeLock = null;
+async function holdWakeLock() {
+  if (wakeLock || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+  try { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.addEventListener('release', () => { wakeLock = null; }); } catch {}
+}
+function dropWakeLock() {
+  if (wakeLock) { try { wakeLock.release(); } catch {} wakeLock = null; }
+}
+let manageOpen = false;
+let xferSeen = new Set();
+
+function renderRole() {
+  const el = $('roleDisplay');
+  if (el) el.textContent = isHost ? 'Host' : 'Guest';
+}
+
+function showAccessBanner(reason) {
+  guestBlockedReason = reason || '';
+  const el = $('accessBanner');
+  if (!el) return;
+  if (!guestBlockedReason) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const msg = guestBlockedReason === 'kicked'
+    ? '<strong>Disconnected by host.</strong> To rejoin this room, send a new request and wait for the host to accept.'
+    : '<strong>Join request declined.</strong> The host declined access to this room.';
+  el.innerHTML = '<div class="row" style="justify-content:space-between;align-items:center"><span>'+msg+'</span><button class="sec sm" id="rejoinReqBtn">Request to join again</button></div>';
+  el.style.display = 'block';
+  const btn = $('rejoinReqBtn');
+  if (btn) btn.onclick = () => { guestBlockedReason = ''; el.style.display = 'none'; void startSwarm(room, keyRaw, false); };
+}
+
+function stopSwarmConnections() {
+  swarmGen++;
+  for (const s of sockets) { try { s.onclose=null; s.close(); } catch {} }
+  for (const p of pendingOffers.values()) { try { p.pc.close(); } catch {} }
+  for (const p of peers.values()) { try { p.dc.onclose=null; p.pc.close(); } catch {} }
+  sockets = []; pendingOffers.clear(); peers.clear();
+}
+
+function cancelTransfersForPeer(remoteId) {
+  for (const [id, st] of activeSends.entries()) {
+    if (st.peerIds.has(remoteId)) {
+      st.peerIds.delete(remoteId);
+      if (st.peerIds.size === 0) {
+        st.cancelled = true;
+        const m = xferMeta.get(id) || { name: 'File', size: 0 };
+        upsertXfer(id, xferProgressHtml(m.name, esc(fmtBytes(m.size))+' · <span class="muted">Cancelled (peer disconnected)</span>', 0, '', id, false));
+        activeSends.delete(id);
+      }
+    }
+  }
+  for (const [id, rec] of incoming.entries()) {
+    if (rec.peerId === remoteId) {
+      rec.cancelled = true;
+      if (rec.chunks) rec.chunks.length = 0;
+      incoming.delete(id);
+      revokeBlob(id);
+      upsertXfer(id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="muted">Cancelled (peer disconnected)</span>', 0, '', id, false));
+    }
+  }
+}
+
+const blobUrls = new Map();
+function revokeBlob(id) {
+  const u = blobUrls.get(id);
+  if (u) {
+    try { URL.revokeObjectURL(u); } catch {}
+    blobUrls.delete(id);
+  }
+}
+function discardReceivedFile(id) {
+  revokeBlob(id);
+  const m = xferMeta.get(id) || { name: 'File', size: 0 };
+  upsertXfer(id, xferProgressHtml(m.name, esc(fmtBytes(m.size))+' · <span class="muted">Cleared from memory</span>', 0, '', id, false));
+}
+window.addEventListener('beforeunload', () => {
+  for (const u of blobUrls.values()) { try { URL.revokeObjectURL(u); } catch {} }
+  blobUrls.clear();
+  for (const rec of incoming.values()) { rec.cancelled = true; if (rec.chunks) rec.chunks.length = 0; }
+  incoming.clear();
+});
+
+async function cancelTransferById(id, fromRemote) {
+  const sendSt = activeSends.get(id);
+  if (sendSt) {
+    sendSt.cancelled = true;
+    activeSends.delete(id);
+    if (!fromRemote) {
+      for (const pid of sendSt.peerIds) {
+        const p = peers.get(pid);
+        if (p && p.admission === 'approved' && p.dc.readyState === 'open') {
+          try { await sendCtrl(p.dc, { kind: 'file:cancel', id }); } catch {}
+        }
+      }
+    }
+    const m = xferMeta.get(id) || { name: 'File', size: 0 };
+    upsertXfer(id, xferProgressHtml(m.name, esc(fmtBytes(m.size))+' · <span class="muted">'+(fromRemote ? 'Cancelled by peer' : 'Cancelled')+'</span>', 0, '', id, false));
+    return;
+  }
+  const rec = incoming.get(id);
+  if (rec) {
+    rec.cancelled = true;
+    if (rec.chunks) rec.chunks.length = 0;
+    incoming.delete(id);
+    revokeBlob(id);
+    if (!fromRemote) {
+      const p = peers.get(rec.peerId);
+      if (p && p.dc.readyState === 'open') {
+        try { await sendCtrl(p.dc, { kind: 'file:cancel', id }); } catch {}
+      }
+    }
+    upsertXfer(id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="muted">'+(fromRemote ? 'Cancelled by sender' : 'Cancelled')+'</span>', 0, '', id, false));
+  }
+}
+
+function renderTrackers() {
+  const box = $('trackers');
+  if (!box) return;
+  const w = s => s==='connected'?0:s==='connecting'?1:s==='closed'?2:3;
+  const sorted = TRACKERS.slice().sort((a,b) => {
+    const sa = trackerState.get(a) || 'ready', sb = trackerState.get(b) || 'ready';
+    if (w(sa) !== w(sb)) return w(sa) - w(sb);
+    return (trackerLatency.get(a) || 99999) - (trackerLatency.get(b) || 99999);
+  });
+  const okCount = sorted.filter(u => trackerState.get(u) === 'connected').length;
+  const sum = $('trackerSummary');
+  if (sum) sum.textContent = okCount + '/' + sorted.length + ' connected · key never shared';
+  box.innerHTML = sorted.map(u => {
+    const st = trackerState.get(u) || 'ready';
+    const ms = trackerLatency.get(u);
+    const label = st==='connected' && ms ? 'connected · '+ms+' ms' : st;
+    const cls = st==='connected'?'ok':(st==='error'||st==='blocked'||st==='timeout')?'bad':st==='connecting'?'warn':'muted';
+    const rm = manageOpen && TRACKERS.length > 1 ? '<button class="xbtn" data-rm="'+esc(u)+'" title="Remove tracker">×</button>' : '';
+    return '<div class="tracker"><span class="mono" style="overflow:hidden;text-overflow:ellipsis">'+esc(u.replace('wss://',''))+'</span><span class="row" style="gap:4px;flex-wrap:nowrap"><span class="'+cls+'">'+esc(label)+'</span>'+rm+'</span></div>';
+  }).join('');
+  box.querySelectorAll('[data-rm]').forEach(btn => {
+    btn.onclick = () => {
+      const target = btn.getAttribute('data-rm');
+      customTrackers = customTrackers.filter(x => x !== target);
+      try { localStorage.setItem('natbeam_p_custom', JSON.stringify(customTrackers)); } catch {}
+      TRACKERS = TRACKERS.filter(x => x !== target);
+      renderTrackers();
+    };
+  });
+}
+
+function disconnectPeerByHost(remoteId) {
+  const p = peers.get(remoteId);
+  if (!p) return;
+  cancelTransfersForPeer(remoteId);
+  peers.delete(remoteId);
+  renderPeers();
+  if (p.dc && p.dc.readyState === 'open') {
+    void sendCtrl(p.dc, { kind: 'host:kicked' }).finally(() => {
+      setTimeout(() => { try { p.dc.close(); } catch {} try { p.pc.close(); } catch {} }, 120);
+    });
+  } else {
+    try { p.pc.close(); } catch {}
+  }
+}
+
+function acceptGuest(remoteId) {
+  const p = peers.get(remoteId);
+  if (!p || !isHost) return;
+  p.admission = 'approved';
+  renderPeers();
+  void sendCtrl(p.dc, { kind: 'host:approved', name: myDeviceName, deviceType: selfClient.deviceType, os: selfClient.os, browser: selfClient.browser });
+  void refreshStatsFor(remoteId);
+  setTimeout(() => void refreshStatsFor(remoteId), 1000);
+}
+
+function declineGuest(remoteId) {
+  const p = peers.get(remoteId);
+  if (!p || !isHost) return;
+  peers.delete(remoteId);
+  renderPeers();
+  if (p.dc && p.dc.readyState === 'open') {
+    void sendCtrl(p.dc, { kind: 'host:declined' }).finally(() => {
+      setTimeout(() => { try { p.dc.close(); } catch {} try { p.pc.close(); } catch {} }, 120);
+    });
+  } else {
+    try { p.pc.close(); } catch {}
+  }
+}
+
+function renderPeers() {
+  renderRole();
+  const all = Array.from(peers.values());
+  const approved = all.filter(p => p.verified && p.admission === 'approved');
+  const pending = all.filter(p => p.verified && p.admission === 'pending');
+  $('peerBadge').textContent = approved.length + ' connected';
+  if ($('peerCount')) $('peerCount').textContent = String(approved.length);
+  const canSend = approved.length > 0 && !guestBlockedReason;
+  $('pickFiles').disabled = $('noteInput').disabled = $('sendNote').disabled = !canSend;
+  $('noteInput').placeholder = canSend ? 'Send text or link directly…' : (pending.length && !isHost ? 'Waiting for host approval…' : 'Connect a peer to send text or links…');
+  if ($('dropTitle')) {
+    $('dropTitle').textContent = canSend ? 'Drop files to send peer-to-peer' : (pending.length && !isHost ? 'Waiting for host to accept' : 'Waiting for a verified peer');
+  }
+  $('dropLabel').textContent = canSend
+    ? 'AES-256-GCM encrypted WebRTC DataChannel with SHA-256 verification.'
+    : (pending.length && !isHost
+      ? 'The host must approve your request before you can send or receive files.'
+      : 'Share the link or QR Code with your other device.');
+  if (all.length === 0) {
+    $('peers').innerHTML = '<span class="muted">'+(guestBlockedReason ? 'Disconnected from room.' : 'No verified peer connected yet. Identity details appear only after key verification and approval.')+'</span>';
+    return;
+  }
+  $('peers').innerHTML = all.map(p => {
+    if (!p.verified) {
+      return '<div class="peer-card"><div class="peer-head"><span class="muted">Completing handshake…</span><span class="warn">Verifying key</span></div><div class="meta">Identity shown once the encryption key is verified.</div></div>';
+    }
+    if (p.admission === 'pending') {
+      if (isHost) {
+        return '<div class="invite-box">'
+          + '<div class="peer-head"><strong>'+esc(p.name)+' wants to join</strong><span class="warn">Pending</span></div>'
+          + '<div class="meta" style="margin-bottom:8px">Key verified · approve to share files and clipboard</div>'
+          + '<div class="row"><button class="sm" data-accept="'+esc(p.id)+'">Accept</button><button class="sec sm danger" data-decline="'+esc(p.id)+'">Decline</button></div>'
+          + '</div>';
+      }
+      return '<div class="peer-card"><div class="peer-head"><span class="muted">Host found</span><span class="warn">Awaiting approval</span></div><div class="meta">Waiting for the host to accept your request to join…</div></div>';
+    }
+    const devLabel = p.deviceType === 'mobile' ? 'Phone' : p.deviceType === 'tablet' ? 'Tablet' : 'Desktop';
+    const ep = p.remoteIp ? ((p.remoteIp.indexOf(':')>=0 ? '['+p.remoteIp+']' : p.remoteIp) + (p.remotePort ? ':'+p.remotePort : '') + (p.protocol ? ' · '+p.protocol : '')) : '';
+    const roleTag = p.remoteIsHost ? ' (Host)' : '';
+    const kickBtn = isHost ? '<button class="sec sm danger" data-kick="'+esc(p.id)+'">Disconnect</button>' : '';
+    return '<div class="peer-card">'
+      + '<div class="peer-head"><strong>'+esc(p.name + roleTag)+'</strong><span class="ok">Approved</span></div>'
+      + '<div class="peer-kv"><span>Device</span><span>'+esc(devLabel + ' · ' + (p.os||'Unknown') + ' · ' + (p.browser||'Browser'))+'</span></div>'
+      + '<div class="peer-kv"><span>Path</span><span>'+esc(pathLabel(p.candidateType))+'</span></div>'
+      + (ep ? '<div class="peer-kv"><span>Endpoint</span><span>'+esc(ep)+'</span></div>' : '')
+      + (p.rttMs ? '<div class="peer-kv"><span>Latency</span><span>'+esc(p.rttMs)+' ms</span></div>' : '')
+      + (kickBtn ? '<div class="row" style="margin-top:8px;justify-content:flex-end">'+kickBtn+'</div>' : '')
+      + '</div>';
+  }).join('');
+
+  $('peers').querySelectorAll('[data-accept]').forEach(b => { b.onclick = () => acceptGuest(b.getAttribute('data-accept')); });
+  $('peers').querySelectorAll('[data-decline]').forEach(b => { b.onclick = () => declineGuest(b.getAttribute('data-decline')); });
+  $('peers').querySelectorAll('[data-kick]').forEach(b => { b.onclick = () => disconnectPeerByHost(b.getAttribute('data-kick')); });
+}
+function addNote(who, text) {
+  const d = document.createElement('div'); d.className='note-row';
+  const body = document.createElement('div');
+  body.innerHTML = '<strong>'+esc(who)+':</strong> '+esc(text);
+  d.appendChild(body);
+  if (who !== 'You') {
+    const b = document.createElement('button');
+    b.className = 'sec sm'; b.textContent = 'Copy';
+    b.onclick = async () => { const ok = await copyText(text); b.textContent = ok ? 'Copied' : 'Failed'; setTimeout(()=>b.textContent='Copy',1500); };
+    d.appendChild(b);
+  }
+  $('notes').prepend(d);
+}
+function upsertXfer(id, html) {
+  if (!xferSeen.has(id)) {
+    if (xferSeen.size === 0) $('xfers').innerHTML = '';
+    xferSeen.add(id);
+    if ($('xferCount')) $('xferCount').textContent = String(xferSeen.size);
+  }
+  let el = document.getElementById('xf-'+id);
+  if (!el) { el = document.createElement('div'); el.className='item'; el.id='xf-'+id; $('xfers').prepend(el); }
+  el.innerHTML = html;
+  const cBtn = el.querySelector('[data-cancel-xf]');
+  if (cBtn) cBtn.onclick = () => { void cancelTransferById(cBtn.getAttribute('data-cancel-xf'), false); };
+  const dBtn = el.querySelector('[data-discard-xf]');
+  if (dBtn) dBtn.onclick = () => { discardReceivedFile(dBtn.getAttribute('data-discard-xf')); };
+}
+const TE = new TextEncoder(), TD = new TextDecoder();
+function waitIce(pc) {
+  return new Promise(res => {
+    if (pc.iceGatheringState === 'complete') return res();
+    const t = setTimeout(res, 1500);
+    pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === 'complete') { clearTimeout(t); res(); } };
+  });
+}
+async function encJson(obj) {
+  const iv = randBytes(12);
+  const ct = await aesEncryptRaw(iv, TE.encode(JSON.stringify(obj)));
+  return { iv: b64u(iv), ct: b64u(ct) };
+}
+async function decJson(env) {
+  const pt = await aesDecryptRaw(ub64u(env.iv), ub64u(env.ct));
+  return JSON.parse(TD.decode(pt));
+}
+function packChunkFast(idBytes, idx, iv, ct) {
+  const out = new Uint8Array(1 + idBytes.length + 4 + 12 + ct.byteLength);
+  out[0] = idBytes.length; out.set(idBytes, 1);
+  new DataView(out.buffer).setUint32(1 + idBytes.length, idx, false);
+  out.set(iv, 1 + idBytes.length + 4); out.set(ct, 1 + idBytes.length + 4 + 12);
+  return out;
+}
+function packChunk(id, idx, iv, ct) {
+  return packChunkFast(TE.encode(id), idx, iv, ct);
+}
+function unpackChunk(u) {
+  const tl = u[0]; const dv = new DataView(u.buffer, u.byteOffset, u.byteLength);
+  return {
+    id: TD.decode(u.subarray(1, 1+tl)),
+    idx: dv.getUint32(1+tl, false),
+    iv: u.subarray(1+tl+4, 1+tl+16),
+    ct: u.subarray(1+tl+16)
+  };
+}
+async function sendCtrl(dc, payload) {
+  if (!dc || dc.readyState !== 'open') return;
+  const env = await encJson(payload);
+  dc.send(JSON.stringify({_wt: env}));
+}
+function xferProgressHtml(name, metaText, pct, cls, id, canCancel) {
+  const cancelBtn = canCancel && id ? '<button class="sec sm danger" data-cancel-xf="'+esc(id)+'">Cancel</button>' : '';
+  return '<div class="xfer-head"><strong>'+esc(name)+'</strong>'+cancelBtn+'</div>'
+    + '<div class="meta mono">'+metaText+'</div>'
+    + '<div class="prog"><div class="bar'+(cls?' '+cls:'')+'"><i style="width:'+pct+'%"></i></div><span class="pct mono">'+pct+'%</span></div>';
+}
+async function refreshStatsFor(remoteId) {
+  const entry = peers.get(remoteId);
+  if (!entry || !entry.pc || entry.admission !== 'approved') return;
+  try {
+    const stats = await entry.pc.getStats();
+    let chosen = null;
+    stats.forEach(r => {
+      if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+        if (r.nominated) chosen = r;
+        else if (!chosen) chosen = r;
+      }
+    });
+    if (!chosen) return;
+    const loc = chosen.localCandidateId ? stats.get(chosen.localCandidateId) : null;
+    const rem = chosen.remoteCandidateId ? stats.get(chosen.remoteCandidateId) : null;
+    entry.candidateType = (rem && rem.candidateType) || (loc && loc.candidateType) || 'direct';
+    entry.remoteIp = (rem && (rem.address || rem.ip)) || null;
+    entry.remotePort = (rem && typeof rem.port === 'number') ? rem.port : null;
+    entry.protocol = ((rem && rem.protocol) || (loc && loc.protocol) || '').toUpperCase() || null;
+    if (typeof chosen.currentRoundTripTime === 'number') entry.rttMs = Math.max(1, Math.round(chosen.currentRoundTripTime * 1000));
+    renderPeers();
+  } catch {}
+}
+function bindDc(remoteId, pc, dc) {
+  dc.binaryType = 'arraybuffer';
+  try { dc.bufferedAmountLowThreshold = 512 * 1024; } catch {}
+  let restarted = false;
+  pc.oniceconnectionstatechange = () => {
+    const st = pc.iceConnectionState;
+    if ((st === 'disconnected' || st === 'failed') && !restarted && typeof pc.restartIce === 'function') {
+      restarted = true;
+      try { pc.restartIce(); } catch {}
+    }
+    if (st === 'connected' || st === 'completed') void refreshStatsFor(remoteId);
+  };
+  dc.onopen = async () => {
+    peers.set(remoteId, {id: remoteId, pc, dc, name: 'Remote device', deviceType: 'desktop', os: '', browser: '', candidateType: 'direct', remoteIp: null, remotePort: null, protocol: null, rttMs: null, verified: false, admission: 'pending', remoteIsHost: false});
+    renderPeers();
+    try {
+      await sendCtrl(dc, {
+        kind: 'hello',
+        name: myDeviceName,
+        deviceType: selfClient.deviceType,
+        os: selfClient.os,
+        browser: selfClient.browser,
+        isHost,
+        createdAt: roomCreatedAt,
+        instanceId: myInstanceId
+      });
+    } catch {}
+  };
+  dc.onclose = () => {
+    cancelTransfersForPeer(remoteId);
+    peers.delete(remoteId);
+    renderPeers();
+  };
+  let pendingCtrl = 0;
+  const earlyChunks = new Map();
+  async function processBinaryChunk(rawBytes) {
+    const entry = peers.get(remoteId);
+    if (!entry || entry.admission !== 'approved') return;
+    const p = unpackChunk(rawBytes);
+    const rec = incoming.get(p.id);
+    if (!rec) {
+      if (pendingCtrl > 0) {
+        let q = earlyChunks.get(p.id);
+        if (!q) { q = []; earlyChunks.set(p.id, q); }
+        if (q.length < 64) q.push(rawBytes.slice());
+      }
+      return;
+    }
+    if (rec.cancelled) return;
+    if (p.idx < 0 || p.idx >= rec.total) return;
+    let plain;
+    try {
+      plain = await aesDecryptRaw(p.iv, p.ct);
+    } catch {
+      rec.cancelled = true;
+      if (rec.chunks) rec.chunks.length = 0;
+      incoming.delete(p.id);
+      upsertXfer(p.id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="bad">Decryption failed — check invite link</span>', 0, 'bad', p.id, false));
+      return;
+    }
+    if (rec.cancelled || !incoming.has(p.id)) return;
+    if (!rec.chunks[p.idx]) { rec.chunks[p.idx] = plain; rec.got++; rec.bytes += plain.byteLength; }
+    const now = Date.now();
+    if (rec.got >= rec.total || !rec.lastUiAt || (now - rec.lastUiAt) >= 120) {
+      rec.lastUiAt = now;
+      const elapsed = Math.max(0.05, (now - rec.startedAt) / 1000);
+      const speed = rec.bytes / elapsed;
+      const remBytes = Math.max(0, rec.size - rec.bytes);
+      const pct = rec.size > 0 ? Math.min(100, Math.round(rec.bytes / rec.size * 100)) : 100;
+      upsertXfer(p.id, xferProgressHtml(rec.name, esc(fmtBytes(rec.bytes)+' / '+fmtBytes(rec.size)+' · '+fmtSpeed(speed)+' · ETA '+fmtEta(remBytes, speed)), pct, '', p.id, true));
+    }
+    if (rec.got >= rec.total) {
+      if (rec.hasDone || rec.sha256) await finalizeIncoming(p.id, dc);
+      else {
+        rec.awaitingDone = true;
+        upsertXfer(p.id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="muted">Verifying integrity…</span>', 100, '', p.id, true));
+      }
+    }
+  }
+  dc.onmessage = async (ev) => {
+    try {
+      const entry = peers.get(remoteId);
+      const isBin = (ev.data instanceof ArrayBuffer) || ArrayBuffer.isView(ev.data) || (typeof Blob !== 'undefined' && ev.data instanceof Blob);
+      if (isBin) {
+        if (!entry || entry.admission !== 'approved') return;
+        const rawBytes = ev.data instanceof ArrayBuffer
+          ? new Uint8Array(ev.data)
+          : ArrayBuffer.isView(ev.data)
+            ? new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength)
+            : new Uint8Array(await ev.data.arrayBuffer());
+        await processBinaryChunk(rawBytes);
+        return;
+      }
+      const w = JSON.parse(ev.data); if (!w._wt) return;
+      pendingCtrl++;
+      try {
+        let msg;
+        try {
+          msg = await decJson(w._wt);
+        } catch {
+          showBanner('<strong>Key mismatch:</strong> A peer connected using a different encryption key. Make sure both devices use the exact same invite link.');
+          return;
+        }
+        const kind = String(msg.kind || msg.k || '');
+        if (kind === 'hello') {
+          if (!entry) return;
+          entry.name = String(msg.name || 'Remote device').slice(0, 40);
+          entry.deviceType = (msg.deviceType === 'mobile' || msg.deviceType === 'tablet' || msg.deviceType === 'desktop') ? msg.deviceType : 'desktop';
+          entry.os = String(msg.os || '').slice(0, 24) || 'Unknown OS';
+          entry.browser = String(msg.browser || '').slice(0, 24) || 'Browser';
+          entry.remoteIsHost = Boolean(msg.isHost);
+          entry.verified = true;
+
+          // Deterministic tie-breaker if two devices both claim Host
+          const remCreated = Number(msg.createdAt || Date.now());
+          const remInst = String(msg.instanceId || '');
+          if (isHost && entry.remoteIsHost) {
+            const iWin = (roomCreatedAt < remCreated) || (roomCreatedAt === remCreated && myInstanceId < remInst);
+            if (!iWin) {
+              isHost = false;
+              try { if (sessionStorage.getItem('natbeam_host_room') === room) sessionStorage.removeItem('natbeam_host_room'); } catch {}
+            }
+          } else if (!isHost && !entry.remoteIsHost) {
+            if (myInstanceId < remInst) {
+              isHost = true;
+              try { sessionStorage.setItem('natbeam_host_room', room); } catch {}
+            }
+          }
+          // Always start pending until Host explicitly approves!
+          entry.admission = 'pending';
+          renderPeers();
+          return;
+        }
+        if (kind === 'host:approved') {
+          if (!entry) return;
+          isHost = false;
+          try { if (sessionStorage.getItem('natbeam_host_room') === room) sessionStorage.removeItem('natbeam_host_room'); } catch {}
+          entry.name = String(msg.name || entry.name).slice(0, 40);
+          entry.deviceType = (msg.deviceType === 'mobile' || msg.deviceType === 'tablet' || msg.deviceType === 'desktop') ? msg.deviceType : entry.deviceType;
+          entry.os = String(msg.os || entry.os).slice(0, 24) || 'Unknown OS';
+          entry.browser = String(msg.browser || entry.browser).slice(0, 24) || 'Browser';
+          entry.remoteIsHost = true;
+          entry.verified = true;
+          entry.admission = 'approved';
+          showAccessBanner('');
+          renderPeers();
+          void refreshStatsFor(remoteId);
+          setTimeout(() => void refreshStatsFor(remoteId), 1000);
+          return;
+        }
+        if (kind === 'host:declined' || kind === 'host:kicked') {
+          const reason = kind === 'host:kicked' ? 'kicked' : 'declined';
+          cancelTransfersForPeer(remoteId);
+          stopSwarmConnections();
+          showAccessBanner(reason);
+          renderPeers();
+          return;
+        }
+
+        // Strictly enforce host admission gate: ignore all content until approved!
+        if (!entry || entry.admission !== 'approved') return;
+
+        if (kind === 'note') {
+          addNote(String(msg.senderName || 'Peer'), String(msg.text || ''));
+          return;
+        }
+        if (kind === 'file:cancel') {
+          await cancelTransferById(String(msg.id || ''), true);
+          return;
+        }
+        if (kind === 'file:offer' || kind === 'offer') {
+          const total = Number(msg.totalChunks != null ? msg.totalChunks : (msg.total || 0));
+          const size = Number(msg.size || 0);
+          const name = sanitizeName(msg.name || 'file.bin');
+          incoming.set(msg.id, { peerId: remoteId, name, size, mime: msg.mime || 'application/octet-stream', sha256: String(msg.sha256 || ''), hasDone: Boolean(msg.sha256), total, chunks: new Array(total).fill(null), got: 0, bytes: 0, startedAt: Date.now(), lastUiAt: 0, cancelled: false, awaitingDone: false, finalizing: false });
+          xferMeta.set(msg.id, { name, size });
+          upsertXfer(msg.id, xferProgressHtml(name, esc('0 B / '+fmtBytes(size)+' · Starting…'), 0, '', msg.id, true));
+          const queued = earlyChunks.get(msg.id);
+          if (queued) {
+            earlyChunks.delete(msg.id);
+            for (const qRaw of queued) { void processBinaryChunk(qRaw); }
+          }
+          if (total === 0 && msg.sha256) {
+            await finalizeIncoming(msg.id, dc);
+          }
+          return;
+        }
+        if (kind === 'file:done') {
+          const rec = incoming.get(msg.id);
+          if (!rec || rec.cancelled) return;
+          rec.sha256 = String(msg.sha256 || '');
+          rec.hasDone = true;
+          if (rec.got >= rec.total) await finalizeIncoming(msg.id, dc);
+          return;
+        }
+        if (kind === 'file:verified') {
+          const ok = Boolean(msg.verified);
+          const modeLabel = msg.mode === 'gcm' ? 'Verified (AES-GCM)' : (ok ? 'SHA-256 verified' : 'Hash mismatch');
+          const m = xferMeta.get(msg.id) || { name: 'File', size: 0 };
+          activeSends.delete(msg.id);
+          upsertXfer(msg.id, xferProgressHtml(m.name, esc(fmtBytes(m.size))+' · <span class="'+(ok?'ok':'bad')+'">'+modeLabel+'</span>', 100, ok?'ok':'bad', msg.id, false));
+        }
+      } finally {
+        pendingCtrl = Math.max(0, pendingCtrl - 1);
+        if (pendingCtrl === 0) earlyChunks.clear();
+      }
+    } catch {}
+  };
+}
+
+async function finalizeIncoming(id, dc) {
+  const rec = incoming.get(id);
+  if (!rec || rec.cancelled || rec.finalizing) return;
+  rec.finalizing = true;
+  try {
+    const merged = new Uint8Array(rec.size); let o = 0;
+    for (let ci = 0; ci < rec.chunks.length; ci++) {
+      const c = rec.chunks[ci];
+      if (c) { merged.set(c, o); o += c.byteLength; rec.chunks[ci] = null; }
+    }
+    rec.chunks.length = 0;
+    const useSha = Boolean(rec.sha256);
+    const ok = useSha ? ((await sha256Hex(merged)) === rec.sha256) : (o === rec.size);
+    if (rec.cancelled || !incoming.has(id)) return;
+    incoming.delete(id);
+    if (!ok) {
+      upsertXfer(id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="bad">Hash mismatch · discarded</span>', 100, 'bad', id, false));
+      await sendCtrl(dc, { kind: 'file:verified', id, verified: false, mode: useSha ? 'sha256' : 'gcm' });
+      return;
+    }
+    const blob = new Blob([merged], { type: rec.mime || 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    blobUrls.set(id, url);
+    let autoSaved = false;
+    try {
+      const a = document.createElement('a');
+      a.href = url; a.download = rec.name; a.style.display = 'none';
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      autoSaved = true;
+    } catch {}
+    const saveLabel = autoSaved ? 'Save again' : 'Save file';
+    const baseStatus = useSha ? 'SHA-256 verified' : 'Verified (AES-GCM)';
+    const statusLabel = autoSaved ? (baseStatus + ' · saved') : baseStatus;
+    const actions = '<a class="dl" href="'+url+'" download="'+esc(rec.name)+'">'+saveLabel+'</a> · <button class="sec sm" data-discard-xf="'+esc(id)+'" style="padding:2px 8px;font-size:11px">Clear from memory</button>';
+    upsertXfer(id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="ok">'+statusLabel+'</span> · '+actions, 100, 'ok', id, false));
+    await sendCtrl(dc, { kind: 'file:verified', id, verified: true, mode: useSha ? 'sha256' : 'gcm' });
+  } catch (err) {
+    if (rec.chunks) rec.chunks.length = 0;
+    incoming.delete(id);
+    revokeBlob(id);
+    const reason = err && err.message ? err.message : 'Verification error';
+    upsertXfer(id, xferProgressHtml(rec.name, esc(fmtBytes(rec.size))+' · <span class="bad">Failed: '+esc(reason)+'</span>', 0, 'bad', id, false));
+  }
+}
+
+function updateAddressBar() {
+  if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+  try {
+    history.replaceState(null, '', '?room=' + encodeURIComponent(room) + '#k=' + encodeURIComponent(keyRaw));
+  } catch {}
+}
+
+async function startSwarm(r, kRaw, asHost) {
+  stopSwarmConnections();
+  for (const rec of incoming.values()) { rec.cancelled = true; if (rec.chunks) rec.chunks.length = 0; }
+  incoming.clear();
+  for (const u of blobUrls.values()) { try { URL.revokeObjectURL(u); } catch {} }
+  blobUrls.clear();
+  for (const st of activeSends.values()) st.cancelled = true;
+  activeSends.clear();
+  if (typeof asHost === 'boolean') {
+    isHost = asHost;
+    roomCreatedAt = Date.now();
+  }
+  showAccessBanner('');
+  renderPeers();
+
+  room = String(r || '').trim().toUpperCase() || genRoom();
+  keyRaw = kRaw || b64u(randBytes(32));
+  try {
+    if (isHost) sessionStorage.setItem('natbeam_host_room', room);
+    else if (sessionStorage.getItem('natbeam_host_room') === room) sessionStorage.removeItem('natbeam_host_room');
+  } catch {}
+  $('roomDisplay').textContent = room;
+  renderTrackers();
+  updateAddressBar();
+  try {
+    const words = await computeSasWords(room, keyRaw);
+    $('sasDisplay').textContent = 'Verify: ' + words.slice(0,2).join('-');
+  } catch {}
+
+  if (!useNativeCrypto) {
+    showBanner(
+      '<strong>Compatibility encryption active ('+esc(location.protocol || 'local')+'):</strong> ' +
+      'Your viewer disabled native Web Crypto, so NATBeam switched automatically to built-in pure-JS AES-256-GCM + SHA-256 + SHA-1 and is connecting to the public trackers below.',
+      'info'
+    );
+  } else {
+    hideBanner();
+  }
+
+  if (typeof WebSocket === 'undefined') {
+    for (const url of TRACKERS) trackerState.set(url, 'unavailable');
+    renderTrackers();
+    showBanner('<strong>WebSocket unavailable:</strong> This viewer blocks live WebSocket connections. Tap <strong>⋮ → Open in Chrome/Firefox</strong> or open your hosted <strong>HTTPS link</strong> in Chrome or Safari.');
+    return;
+  }
+  if (typeof RTCPeerConnection === 'undefined') {
+    showBanner('<strong>WebRTC unavailable:</strong> This viewer does not support WebRTC DataChannels. Tap <strong>⋮ → Open in Chrome/Firefox</strong> or open your hosted <strong>HTTPS link</strong> in Chrome or Safari.');
+  }
+
+  let hash = '';
+  try {
+    aesKeyBytes = ub64u(keyRaw);
+    if (aesKeyBytes.length !== 32) throw new Error('Key must decode to 32 bytes (256-bit)');
+    if (useNativeCrypto) {
+      aesKey = await window.crypto.subtle.importKey('raw', aesKeyBytes, {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+    } else {
+      aesKey = null;
+    }
+    hash = await deriveInfoHash(room);
+  } catch (err) {
+    for (const url of TRACKERS) trackerState.set(url, 'error');
+    renderTrackers();
+    showBanner('<strong>Could not initialize encryption:</strong> ' + esc(err && err.message ? err.message : String(err)) + '. Try refreshing the page or double-checking the invite link.');
+    return;
+  }
+
+  const myGen = ++swarmGen;
+  const opened = new Set();
+  const openTracker = (url) => {
+    if (myGen !== swarmGen || opened.has(url)) return;
+    opened.add(url);
+    trackerState.set(url, 'connecting');
+    renderTrackers();
+    const t0 = Date.now();
+    let ws;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      trackerState.set(url, 'error');
+      renderTrackers();
+      return;
+    }
+    sockets.push(ws);
+    const connectTimer = setTimeout(() => {
+      if (ws.readyState === 0) {
+        trackerState.set(url, 'timeout');
+        renderTrackers();
+        try { ws.close(); } catch {}
+      }
+    }, 8000);
+    ws.onopen = async () => {
+      clearTimeout(connectTimer);
+      trackerLatency.set(url, Math.max(1, Date.now() - t0));
+      trackerState.set(url, 'connected');
+      renderTrackers();
+      if (typeof RTCPeerConnection === 'undefined') return;
+      try {
+        const offers = [];
+        for (let i=0;i<2;i++) {
+          const oid = toBin(randBytes(20));
+          const pc = new RTCPeerConnection(RTC_CFG);
+          const dc = pc.createDataChannel('natbeam-wt', {ordered:true});
+          pendingOffers.set(oid, {pc, dc});
+          await pc.setLocalDescription(await pc.createOffer());
+          await waitIce(pc);
+          if (pc.localDescription) offers.push({ offer_id: oid, offer: { type:'offer', sdp: pc.localDescription.sdp } });
+        }
+        if (ws.readyState === 1 && offers.length) {
+          ws.send(JSON.stringify({ action:'announce', info_hash:hash, peer_id:myId, numwant:5, uploaded:0, downloaded:0, left:1, offers }));
+        }
+      } catch {}
+    };
+    ws.onerror = () => { clearTimeout(connectTimer); trackerState.set(url, 'error'); renderTrackers(); };
+    ws.onclose = () => {
+      clearTimeout(connectTimer);
+      const st = trackerState.get(url);
+      if (st !== 'error' && st !== 'timeout') trackerState.set(url, 'closed');
+      renderTrackers();
+    };
+    ws.onmessage = async (ev) => {
+      let msg; try { msg = JSON.parse(ev.data); } catch { return; }
+      if (!msg || msg.peer_id === myId) return;
+      try {
+        if (msg.offer && msg.offer_id && msg.peer_id && !peers.has(msg.peer_id) && typeof RTCPeerConnection !== 'undefined') {
+          const pc = new RTCPeerConnection(RTC_CFG);
+          pc.ondatachannel = e => bindDc(msg.peer_id, pc, e.channel);
+          await pc.setRemoteDescription(msg.offer);
+          await pc.setLocalDescription(await pc.createAnswer());
+          await waitIce(pc);
+          if (ws.readyState === 1 && pc.localDescription) {
+            ws.send(JSON.stringify({ action:'announce', info_hash:hash, peer_id:myId, to_peer_id:msg.peer_id, offer_id:msg.offer_id, numwant:0, answer:{ type:'answer', sdp:pc.localDescription.sdp } }));
+          }
+        }
+        if (msg.answer && msg.offer_id && msg.peer_id) {
+          const pend = pendingOffers.get(msg.offer_id); if (!pend) return;
+          pendingOffers.delete(msg.offer_id);
+          bindDc(msg.peer_id, pend.pc, pend.dc);
+          await pend.pc.setRemoteDescription(msg.answer);
+        }
+      } catch {}
+    };
+  };
+
+  for (const url of TRACKERS) openTracker(url);
+  void syncLiveTrackers(false).then((updated) => {
+    if (!updated || myGen !== swarmGen) return;
+    for (const url of TRACKERS) openTracker(url);
+  });
+}
+
+async function encodeSignal(kind, sdp) {
+  const raw = new TextEncoder().encode(JSON.stringify({ s: sdp }));
+  if (typeof CompressionStream === 'function') {
+    const cs = new CompressionStream('deflate-raw');
+    const w = cs.writable.getWriter();
+    w.write(raw); w.close();
+    const out = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+    return kind + ':z:' + b64u(out);
+  }
+  return kind + ':r:' + b64u(raw);
+}
+async function decodeSignal(token) {
+  const t = String(token || '').trim();
+  const m = t.match(/^(NB1|NB2):(z|r):([A-Za-z0-9_-]+)$/);
+  if (!m) return null;
+  let bytes = ub64u(m[3]);
+  if (m[2] === 'z') {
+    if (typeof DecompressionStream !== 'function') throw new Error('Browser cannot decompress token');
+    const ds = new DecompressionStream('deflate-raw');
+    const w = ds.writable.getWriter();
+    w.write(bytes); w.close();
+    bytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  }
+  const obj = JSON.parse(new TextDecoder().decode(bytes));
+  return { kind: m[1], sdp: String(obj.s || '') };
+}
+
+let manualPc = null;
+$('genOfferBtn').onclick = async () => {
+  if (typeof RTCPeerConnection === 'undefined') { $('signalStatus').textContent = 'WebRTC unavailable'; return; }
+  if (manualPc) { try { manualPc.close(); } catch {} manualPc = null; }
+  $('signalStatus').textContent = 'Gathering candidates…';
+  try {
+    const pc = new RTCPeerConnection(RTC_CFG);
+    manualPc = pc;
+    const dc = pc.createDataChannel('natbeam-wt', { ordered: true });
+    bindDc('manual-' + genUuid().slice(0,8), pc, dc);
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitIce(pc);
+    const tok = await encodeSignal('NB1', pc.localDescription.sdp);
+    $('signalOut').value = tok; $('signalOut').style.display = 'block';
+    $('copySignalBtn').style.display = 'inline-block';
+    $('qrSignalBtn').style.display = 'inline-block';
+    $('signalStatus').textContent = 'Send this Offer to Device 2';
+  } catch (err) {
+    $('signalStatus').textContent = 'Offer failed';
+  }
+};
+$('copySignalBtn').onclick = async () => {
+  const ok = await copyText($('signalOut').value);
+  $('copySignalBtn').textContent = ok ? 'Copied!' : 'Select & copy';
+  setTimeout(() => $('copySignalBtn').textContent = 'Copy Code', 1600);
+};
+$('qrSignalBtn').onclick = () => {
+  const val = $('signalOut').value; if (!val) return;
+  openQrModal('Direct handshake QR code', val.startsWith('NB2:') ? 'Answer (NB2) · scan on Device 1' : 'Offer (NB1) · scan on Device 2', val, false);
+};
+$('applySignalBtn').onclick = async () => {
+  try {
+    const parsed = await decodeSignal($('signalIn').value);
+    if (!parsed || !parsed.sdp) { $('signalStatus').textContent = 'Invalid code'; return; }
+    if (parsed.kind === 'NB1') {
+      isHost = false; renderRole();
+      const pc = new RTCPeerConnection(RTC_CFG);
+      manualPc = pc;
+      pc.ondatachannel = ev => bindDc('manual-' + genUuid().slice(0,8), pc, ev.channel);
+      await pc.setRemoteDescription({ type: 'offer', sdp: parsed.sdp });
+      await pc.setLocalDescription(await pc.createAnswer());
+      await waitIce(pc);
+      const ans = await encodeSignal('NB2', pc.localDescription.sdp);
+      $('signalOut').value = ans; $('signalOut').style.display = 'block';
+      $('copySignalBtn').style.display = 'inline-block';
+      $('qrSignalBtn').style.display = 'inline-block';
+      $('signalStatus').textContent = 'Send this Answer back to Device 1';
+    } else if (parsed.kind === 'NB2' && manualPc) {
+      await manualPc.setRemoteDescription({ type: 'answer', sdp: parsed.sdp });
+      $('signalStatus').textContent = 'Answer applied — connecting…';
+    } else {
+      $('signalStatus').textContent = 'Create an Offer first';
+    }
+  } catch (err) {
+    $('signalStatus').textContent = 'Could not apply code';
+  }
+};
+
+async function sendFilesList(fileList) {
+  if (!fileList || !fileList.length) return;
+  const approved = Array.from(peers.values()).filter(p => p.verified && p.admission === 'approved' && p.dc.readyState === 'open');
+  if (!approved.length) return;
+  await holdWakeLock();
+  try {
+    for (const f of fileList) {
+      const id = genUuid(), idBytes = TE.encode(id), cleanName = sanitizeName(f.name);
+      const targetIds = new Set(approved.map(p => p.id));
+      const sendState = { id, cancelled: false, peerIds: targetIds };
+      activeSends.set(id, sendState);
+      xferMeta.set(id, { name: cleanName, size: f.size });
+      upsertXfer(id, xferProgressHtml(cleanName, esc('0 B / '+fmtBytes(f.size)+' · Starting…'), 0, '', id, true));
+      try {
+        // Universally safe chunk size (<65536 incl. 69-byte header+tag) works across Chrome, Firefox, Safari, iOS & Android
+        let maxSctp = 65536;
+        for (const pid of targetIds) {
+          const p = peers.get(pid);
+          const ms = p && p.pc && p.pc.sctp && p.pc.sctp.maxMessageSize;
+          if (typeof ms === 'number' && ms > 0 && ms < maxSctp) maxSctp = ms;
+        }
+        const CH = Math.max(8192, Math.min(64000, maxSctp - 256));
+        const HIGH_WATER = 2 * 1024 * 1024;
+        const LOW_WATER = 512 * 1024;
+        const total = f.size === 0 ? 0 : Math.ceil(f.size / CH);
+
+        for (const pid of Array.from(sendState.peerIds)) {
+          const p = peers.get(pid);
+          if (!p || p.admission !== 'approved' || p.dc.readyState !== 'open') continue;
+          try { p.dc.bufferedAmountLowThreshold = LOW_WATER; } catch {}
+          await sendCtrl(p.dc, {
+            kind: 'file:offer', id, name: cleanName, size: f.size,
+            mime: f.type || 'application/octet-stream', sha256: '',
+            totalChunks: total, senderName: myDeviceName
+          });
+        }
+
+        // For files <= 128 MB on native Web Crypto, hash in background without blocking chunk 0!
+        // For huge files (>128 MB), stream via f.slice() to avoid OOM and rely on per-chunk AES-256-GCM auth.
+        const shaPromise = (useNativeCrypto && f.size <= 128 * 1024 * 1024)
+          ? f.arrayBuffer().then(b => sha256Hex(b)).catch(() => '')
+          : Promise.resolve('');
+
+        const startedAt = Date.now();
+        let lastUiAt = 0;
+        const PIPE = useNativeCrypto ? 4 : 1;
+        let sentAnyOverall = false;
+
+        for (let base = 0; base < total; base += PIPE) {
+          if (sendState.cancelled) break;
+          const count = Math.min(PIPE, total - base);
+          const tasks = [];
+          for (let k = 0; k < count; k++) {
+            const i = base + k;
+            const start = i * CH;
+            const end = Math.min(f.size, start + CH);
+            const iv = randBytes(12);
+            tasks.push(
+              f.slice(start, end).arrayBuffer()
+                .then(ab => aesEncryptRaw(iv, new Uint8Array(ab)))
+                .then(ct => ({ i, end, pkt: packChunkFast(idBytes, i, iv, ct) }))
+            );
+          }
+          const batch = await Promise.all(tasks);
+          if (sendState.cancelled) break;
+          let sentAny = false;
+          let lastEnd = 0;
+          for (const item of batch) {
+            if (sendState.cancelled) break;
+            lastEnd = item.end;
+            for (const pid of Array.from(sendState.peerIds)) {
+              const p = peers.get(pid);
+              if (!p || p.admission !== 'approved' || p.dc.readyState !== 'open') continue;
+              if (p.dc.bufferedAmount > HIGH_WATER) {
+                await waitBufferLow(p.dc, LOW_WATER, sendState);
+              }
+              if (!sendState.cancelled && p.dc.readyState === 'open') {
+                p.dc.send(item.pkt);
+                sentAny = true;
+                sentAnyOverall = true;
+              }
+            }
+            if (!sentAny) break;
+          }
+          if (!sentAny) break;
+          const now = Date.now();
+          if (base + count >= total || (now - lastUiAt) >= 120) {
+            lastUiAt = now;
+            const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+            const speed = lastEnd / elapsed;
+            const pct = f.size > 0 ? Math.min(100, Math.round(lastEnd / f.size * 100)) : 100;
+            upsertXfer(id, xferProgressHtml(cleanName, esc(fmtBytes(lastEnd)+' / '+fmtBytes(f.size)+' · '+fmtSpeed(speed)+' · ETA '+fmtEta(f.size - lastEnd, speed)), pct, '', id, true));
+          }
+          if (!useNativeCrypto || (base / PIPE) % 8 === 0) await yieldTick();
+        }
+
+        if (!sendState.cancelled && activeSends.has(id)) {
+          if (total > 0 && !sentAnyOverall) {
+            activeSends.delete(id);
+            upsertXfer(id, xferProgressHtml(cleanName, esc(fmtBytes(f.size))+' · <span class="bad">Failed: peer disconnected</span>', 0, 'bad', id, false));
+            continue;
+          }
+          const sha = await shaPromise;
+          if (sendState.cancelled) continue;
+          for (const pid of Array.from(sendState.peerIds)) {
+            const p = peers.get(pid);
+            if (p && p.admission === 'approved' && p.dc.readyState === 'open') {
+              await sendCtrl(p.dc, { kind: 'file:done', id, sha256: sha });
+            }
+          }
+          if (!sendState.cancelled && activeSends.has(id)) {
+            upsertXfer(id, xferProgressHtml(cleanName, esc(fmtBytes(f.size))+' · <span class="muted">Sent, verifying…</span>', 100, '', id, true));
+          }
+        }
+      } catch (err) {
+        const reason = err && err.message ? err.message : 'Transfer error';
+        activeSends.delete(id);
+        for (const pid of Array.from(sendState.peerIds)) {
+          const p = peers.get(pid);
+          if (p && p.admission === 'approved' && p.dc.readyState === 'open') {
+            try { await sendCtrl(p.dc, { kind: 'file:cancel', id }); } catch {}
+          }
+        }
+        upsertXfer(id, xferProgressHtml(cleanName, esc(fmtBytes(f.size))+' · <span class="bad">Failed: '+esc(reason)+'</span>', 0, 'bad', id, false));
+      }
+    }
+  } finally {
+    dropWakeLock();
+  }
+}
+
+const dropZone = $('dropZone');
+dropZone.ondragover = e => { e.preventDefault(); dropZone.classList.add('over'); };
+dropZone.ondragleave = () => dropZone.classList.remove('over');
+dropZone.ondrop = e => {
+  e.preventDefault(); dropZone.classList.remove('over');
+  if (e.dataTransfer && e.dataTransfer.files) void sendFilesList(e.dataTransfer.files);
+};
+$('pickFiles').onclick = () => $('fileInput').click();
+$('fileInput').onchange = async (e) => {
+  await sendFilesList(e.target.files);
+  e.target.value = '';
+};
+$('sendNote').onclick = async () => {
+  const text = $('noteInput').value.trim(); if (!text) return;
+  const targets = Array.from(peers.values()).filter(p => p.verified && p.admission === 'approved' && p.dc.readyState === 'open');
+  if (!targets.length) return;
+  const payload = { kind: 'note', id: genUuid(), senderName: myDeviceName, text, sentAt: Date.now() };
+  for (const p of targets) await sendCtrl(p.dc, payload);
+  addNote('You', text); $('noteInput').value = '';
+};
+$('noteInput').onkeydown = e => { if (e.key === 'Enter' && !$('sendNote').disabled) $('sendNote').click(); };
+function getInviteUrl() {
+  return location.origin + location.pathname + '?room=' + encodeURIComponent(room) + '#k=' + encodeURIComponent(keyRaw);
+}
+$('roomDisplay').onclick = async () => {
+  const ok = await copyText(getInviteUrl());
+  $('roomDisplay').textContent = ok ? 'Link copied!' : room;
+  setTimeout(() => $('roomDisplay').textContent = room, 1400);
+};
+
+let activeQrText = '', activeQrIsUrl = false;
+function openQrModal(title, subtitle, payload, isUrl) {
+  activeQrText = payload; activeQrIsUrl = Boolean(isUrl);
+  $('qrTitle').textContent = title;
+  $('qrSub').textContent = subtitle;
+  const svg = miniQrSvg(payload, payload.length > 220 ? 280 : 232);
+  $('qrSvgWrap').innerHTML = svg || '<div class="muted" style="padding:20px;text-align:center">Code too long for QR — use Copy Code.</div>';
+  $('qrSas').textContent = isUrl ? ($('sasDisplay').textContent || '') : '';
+  $('qrSas').style.display = isUrl ? 'block' : 'none';
+  $('qrCopyBtn').textContent = isUrl ? 'Copy Invite Link' : 'Copy Code';
+  $('qrOverlay').style.display = 'flex';
+}
+function closeQrModal() { $('qrOverlay').style.display = 'none'; }
+$('qrClose').onclick = closeQrModal;
+$('qrOverlay').onclick = e => { if (e.target === $('qrOverlay')) closeQrModal(); };
+document.addEventListener('keydown', e => { if (e.key === 'Escape' && $('qrOverlay').style.display === 'flex') closeQrModal(); });
+$('qrCopyBtn').onclick = async () => {
+  const ok = await copyText(activeQrText);
+  $('qrCopyBtn').textContent = ok ? 'Copied!' : 'Failed';
+  setTimeout(() => $('qrCopyBtn').textContent = activeQrIsUrl ? 'Copy Invite Link' : 'Copy Code', 1500);
+};
+
+$('qrPairBtn').onclick = () => {
+  const url = getInviteUrl();
+  openQrModal('Scan to join', 'Room ' + room + ' · Opens HTTPS invite link', url, true);
+};
+$('copyUrl').onclick = async () => {
+  const ok = await copyText(getInviteUrl());
+  $('copyUrl').textContent = ok ? 'Copied!' : 'Failed';
+  setTimeout(()=>$('copyUrl').textContent='Copy Link', 1600);
+};
+$('toggleJoin').onclick = () => {
+  const el = $('joinPanel');
+  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+  if (el.style.display === 'block') $('joinInput').focus();
+};
+$('toggleManageTrackers').onclick = () => {
+  manageOpen = !manageOpen;
+  $('manageTrackersPanel').style.display = manageOpen ? 'block' : 'none';
+  $('toggleManageTrackers').textContent = manageOpen ? 'Hide tracker controls ▴' : 'Manage trackers ▾';
+  updateFeedLabel();
+  renderTrackers();
+};
+$('refreshFeed').onclick = async () => {
+  $('refreshFeed').disabled = true; $('refreshFeed').textContent = 'Updating…';
+  await syncLiveTrackers(true);
+  $('refreshFeed').disabled = false; $('refreshFeed').textContent = 'Update list';
+};
+$('addTrackerBtn').onclick = () => {
+  const clean = canonWss($('customTrackerInput').value);
+  if (!clean) { $('trackerErr').textContent = 'Enter a valid wss:// tracker URL.'; $('trackerErr').style.display = 'block'; return; }
+  $('trackerErr').style.display = 'none';
+  if (!customTrackers.includes(clean)) {
+    customTrackers.push(clean);
+    try { localStorage.setItem('natbeam_p_custom', JSON.stringify(customTrackers)); } catch {}
+  }
+  TRACKERS = mergeTrackers(feedUrls);
+  $('customTrackerInput').value = '';
+  void startSwarm(room, keyRaw);
+};
+$('joinBtn').onclick = () => {
+  const raw = $('joinInput').value.trim(); if (!raw) return;
+  if (raw.includes('?room=')) {
+    try {
+      const u = new URL(raw, location.origin);
+      const r = u.searchParams.get('room');
+      const k = new URLSearchParams(u.hash.replace(/^#/,'')).get('k');
+      if (r) { $('joinPanel').style.display='none'; void startSwarm(r, k || keyRaw, false); return; }
+    } catch {}
+  }
+  $('joinPanel').style.display='none'; void startSwarm(raw, keyRaw, false);
+};
+$('reannounce').onclick = () => { void startSwarm(room, keyRaw, isHost); };
+
+hideJsGuard();
+updateFeedLabel();
+renderTrackers();
+
+// PWA offline banner, Install App button, and service worker registration
+function updateOnlineBanner() {
+  const ob = $('offlineBanner');
+  if (ob) ob.style.display = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'block' : 'none';
+}
+updateOnlineBanner();
+window.addEventListener('online', updateOnlineBanner);
+window.addEventListener('offline', updateOnlineBanner);
+
+const isStandalonePwa = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) || (navigator.standalone === true);
+const isIosDevice = /iphone|ipad|ipod/i.test(navigator.userAgent || '');
+let deferredInstallPrompt = null;
+const installBtn = $('installAppBtn');
+if (installBtn && !isStandalonePwa) {
+  if (isIosDevice) {
+    installBtn.textContent = 'Install on iOS';
+    installBtn.style.display = 'inline-block';
+    installBtn.onclick = () => {
+      showBanner('<strong>Install on iPhone / iPad:</strong> Tap <strong>Share</strong> in Safari, then scroll down and tap <strong>Add to Home Screen</strong>.', 'info');
+    };
+  }
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    installBtn.textContent = 'Install App';
+    installBtn.style.display = 'inline-block';
+  });
+  installBtn.onclick = async () => {
+    if (isIosDevice && !deferredInstallPrompt) {
+      showBanner('<strong>Install on iPhone / iPad:</strong> Tap <strong>Share</strong> in Safari, then scroll down and tap <strong>Add to Home Screen</strong>.', 'info');
+      return;
+    }
+    if (!deferredInstallPrompt) return;
+    try {
+      await deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice && choice.outcome === 'accepted') {
+        installBtn.style.display = 'none';
+        deferredInstallPrompt = null;
+      }
+    } catch {}
+  };
+  window.addEventListener('appinstalled', () => {
+    installBtn.style.display = 'none';
+    deferredInstallPrompt = null;
+  });
+}
+
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js', { scope: './' }).catch(() => {});
+  });
+}
+
+window.addEventListener('error', (e) => {
+  if (e && e.message) showBanner('<strong>Runtime error:</strong> ' + esc(e.message));
+});
+const sp = new URLSearchParams(location.search), hp = new URLSearchParams(location.hash.replace(/^#/,''));
+const bootRoom = sp.get('room');
+let savedHostRoom = '';
+try { savedHostRoom = sessionStorage.getItem('natbeam_host_room') || ''; } catch {}
+const bootAsHost = Boolean(!bootRoom || (savedHostRoom && savedHostRoom === bootRoom.trim().toUpperCase()));
+void startSwarm(bootRoom || genRoom(), hp.get('k') || undefined, bootAsHost);
+</script>
+</body>
+</html>
