@@ -99,6 +99,7 @@ test('Android project ZIP is valid and includes LAN-first discovery, Hotspot loc
   const appGradle = strFromU8(files['app/build.gradle.kts']);
   assert.ok(appGradle.includes('https://lmehdi.netlify.app/'));
   assert.ok(appGradle.includes('natbeam.fastDebugAbi'));
+  assert.ok(appGradle.includes('testImplementation(libs.org.json)'));
 });
 
 test('generated Kotlin files have balanced braces, no escaped interpolation leaks, no legacy t discriminator, and no raw newlines in joinToString', () => {

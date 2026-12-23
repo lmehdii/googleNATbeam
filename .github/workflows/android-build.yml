@@ -79,6 +79,22 @@ jobs:
           path: android/dist/NATBeam-debug.apk
           if-no-files-found: error
 
+      - name: Print failed test details to Job Summary
+        if: failure()
+        run: |
+          {
+            echo "## Unit Test Failure Details"
+            for f in app/build/test-results/testDebugUnitTest/TEST-*.xml; do
+              [ -f "$f" ] || continue
+              if grep -q '<failure' "$f"; then
+                echo "### $(basename "$f")"
+                echo '```xml'
+                grep -n -A 8 '<failure' "$f" || true
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Upload test report (if failed)
         if: failure()
         uses: actions/upload-artifact@v4
