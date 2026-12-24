@@ -26,6 +26,9 @@ import { QrScannerModal } from './components/QrScannerModal';
 import { SettingsSheet } from './components/SettingsSheet';
 import { AndroidProjectModal } from './components/AndroidProjectModal';
 
+declare const __INCLUDE_ANDROID__: boolean | undefined;
+const SHOW_ANDROID_SOURCE = typeof __INCLUDE_ANDROID__ === 'undefined' ? true : __INCLUDE_ANDROID__;
+
 interface QrDialogState {
   open: boolean;
   title: string;
@@ -239,13 +242,15 @@ export default function App() {
             >
               Direct Handshake
             </a>
-            <button
-              type="button"
-              onClick={() => setAndroidOpen(true)}
-              className="hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              Android Source
-            </button>
+            {SHOW_ANDROID_SOURCE && (
+              <button
+                type="button"
+                onClick={() => setAndroidOpen(true)}
+                className="hover:text-ink transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Android Source
+              </button>
+            )}
           </nav>
 
           <button
@@ -422,24 +427,26 @@ export default function App() {
                   onShowSignalQr={handleShowSignalQr}
                 />
 
-                <section className="rounded-2xl border border-line bg-surface p-5">
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
-                      <h2 className="text-sm font-semibold text-ink">Android Studio + GitHub Actions</h2>
-                      <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
-                        Download the complete Kotlin + Compose Material 3 repository ZIP with CI/CD workflow, LAN-first NSD + UDP HMAC probe, Offline Hotspot local HTTP/WebSocket server (bundled pure-JS AES-256-GCM), WebRTC, foreground service, and interop tests.
-                      </p>
+                {SHOW_ANDROID_SOURCE && (
+                  <section className="rounded-2xl border border-line bg-surface p-5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <h2 className="text-sm font-semibold text-ink">Android Studio + GitHub Actions</h2>
+                        <p className="mt-1 text-xs leading-relaxed text-ink-secondary">
+                          Download the complete Kotlin + Compose Material 3 repository ZIP with CI/CD workflow, LAN-first NSD + UDP HMAC probe, Offline Hotspot local HTTP/WebSocket server (bundled pure-JS AES-256-GCM), WebRTC, foreground service, and interop tests.
+                        </p>
+                      </div>
+                      <Code2 className="h-4 w-4 shrink-0 text-ink-tertiary" aria-hidden="true" />
                     </div>
-                    <Code2 className="h-4 w-4 shrink-0 text-ink-tertiary" aria-hidden="true" />
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setAndroidOpen(true)}
-                    className="mt-3.5 inline-flex min-h-[38px] items-center rounded-lg border border-line bg-surface px-3.5 text-xs font-semibold text-ink hover:bg-surface-muted whitespace-nowrap cursor-pointer"
-                  >
-                    Browse & Download Full ZIP
-                  </button>
-                </section>
+                    <button
+                      type="button"
+                      onClick={() => setAndroidOpen(true)}
+                      className="mt-3.5 inline-flex min-h-[38px] items-center rounded-lg border border-line bg-surface px-3.5 text-xs font-semibold text-ink hover:bg-surface-muted whitespace-nowrap cursor-pointer"
+                    >
+                      Browse & Download Full ZIP
+                    </button>
+                  </section>
+                )}
               </div>
             </div>
           </>
@@ -470,7 +477,9 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
       />
 
-      <AndroidProjectModal open={androidOpen} onClose={() => setAndroidOpen(false)} />
+      {SHOW_ANDROID_SOURCE && (
+        <AndroidProjectModal open={androidOpen} onClose={() => setAndroidOpen(false)} />
+      )}
     </div>
   );
 }

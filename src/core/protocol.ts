@@ -430,6 +430,69 @@ export function decodeDirectSignal(token: string): DecodedDirectSignal | null {
   };
 }
 
+export async function encodeDirectSignalAsync(
+  kind: 'NB1' | 'NB2',
+  sdp: string,
+  extras: DirectSignalExtras = {},
+): Promise<string> {
+  const obj: Record<string, string> = { s: sdp };
+  if (kind === 'NB1') {
+    if (extras.room) obj.r = normalizeRoomCode(extras.room);
+    if (extras.key) obj.k = extras.key;
+    if (extras.hostPub) obj.h = extras.hostPub;
+  } else if (extras.guestPub) {
+    obj.p = extras.guestPub;
+  }
+  const payload = TEXT_ENCODER.encode(JSON.stringify(obj));
+  if (typeof CompressionStream === 'function') {
+    try {
+      const cs = new CompressionStream('deflate-raw');
+      const writer = cs.writable.getWriter();
+      void writer.write(payload);
+      void writer.close();
+      const compressed = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+      return `${kind}:z:${toBase64Url(compressed)}`;
+    } catch {
+      // fall through to raw token
+    }
+  }
+  return `${kind}:r:${toBase64Url(payload)}`;
+}
+
+export async function decodeDirectSignalAsync(token: string): Promise<DecodedDirectSignal | null> {
+  const match = token.trim().match(/^(NB1|NB2):(z|r):([A-Za-z0-9_-]+)$/);
+  if (!match) return null;
+  const kind = match[1] as 'NB1' | 'NB2';
+  const mode = match[2];
+  let jsonBytes = fromBase64Url(match[3]);
+  if (mode === 'z') {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('Browser cannot decompress NB1/NB2 token');
+    }
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    void writer.write(jsonBytes as BufferSource);
+    void writer.close();
+    jsonBytes = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  }
+  const parsed = JSON.parse(TEXT_DECODER.decode(jsonBytes)) as {
+    s?: unknown;
+    r?: unknown;
+    k?: unknown;
+    h?: unknown;
+    p?: unknown;
+  };
+  if (typeof parsed.s !== 'string' || !parsed.s.trim()) return null;
+  return {
+    kind,
+    sdp: parsed.s,
+    room: typeof parsed.r === 'string' && parsed.r.trim() ? normalizeRoomCode(parsed.r) : null,
+    key: typeof parsed.k === 'string' && parsed.k.trim() ? parsed.k.trim() : null,
+    hostPub: typeof parsed.h === 'string' && parsed.h.trim() ? parsed.h.trim() : null,
+    guestPub: typeof parsed.p === 'string' && parsed.p.trim() ? parsed.p.trim() : null,
+  };
+}
+
 export function resolveHostTieBreaker(
   self: { isHost: boolean; createdAt: number; instanceId: string },
   remote: { isHost: boolean; createdAt: number; instanceId: string },

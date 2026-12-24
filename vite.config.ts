@@ -6,6 +6,9 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    define: {
+      __INCLUDE_ANDROID__: 'true',
+    },
     plugins: [
       react(),
       tailwindcss(),

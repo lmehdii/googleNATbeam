@@ -12,9 +12,9 @@ import {
   canonicalizeWssUrl,
   chunkAadBytes,
   computeChunkSize,
-  decodeDirectSignal,
+  decodeDirectSignalAsync,
   detectClient,
-  encodeDirectSignal,
+  encodeDirectSignalAsync,
   formatBytes,
   formatEta,
   formatSpeed,
@@ -1215,7 +1215,7 @@ export class NatBeamEngine {
       await pc.setLocalDescription(await pc.createOffer());
       await waitIceComplete(pc, 1500);
       if (!pc.localDescription?.sdp) throw new Error('Empty SDP offer');
-      this.directSignalOut = encodeDirectSignal('NB1', pc.localDescription.sdp, {
+      this.directSignalOut = await encodeDirectSignalAsync('NB1', pc.localDescription.sdp, {
         room: this.room,
         key: this.keyRaw,
         hostPub: this.identity.pubB64u,
@@ -1229,7 +1229,7 @@ export class NatBeamEngine {
 
   public async applyDirectSignal(token: string): Promise<void> {
     try {
-      const parsed = decodeDirectSignal(token);
+      const parsed = await decodeDirectSignalAsync(token);
       if (!parsed) {
         this.directSignalStatus = 'Invalid code — expected NB1: or NB2:';
         this.emit();
@@ -1264,7 +1264,7 @@ export class NatBeamEngine {
         await pc.setLocalDescription(await pc.createAnswer());
         await waitIceComplete(pc, 1500);
         if (!pc.localDescription?.sdp) throw new Error('Empty SDP answer');
-        this.directSignalOut = encodeDirectSignal('NB2', pc.localDescription.sdp, {
+        this.directSignalOut = await encodeDirectSignalAsync('NB2', pc.localDescription.sdp, {
           guestPub: this.identity?.pubB64u ?? undefined,
         });
         this.directSignalStatus = 'Send this Answer (NB2) back to Device 1';
