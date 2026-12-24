@@ -47,7 +47,10 @@ class SecureSettingsStore(context: Context) {
                 username = prefs.getString("turn_user", "") ?: "",
                 credential = prefs.getString("turn_pass", "") ?: ""
             ),
-            autoAccept = prefs.getBoolean("auto_accept", false)
+            autoAccept = prefs.getBoolean("auto_accept", false),
+            preferredHotspotSsid = prefs.getString("hs_ssid", "NATBeam-Hotspot")
+                ?.takeIf { it.isNotBlank() }?.take(32) ?: "NATBeam-Hotspot",
+            preferredHotspotPassword = prefs.getString("hs_password", "")?.take(63) ?: ""
         )
     }
 
@@ -63,6 +66,8 @@ class SecureSettingsStore(context: Context) {
             .putString("turn_user", settings.turn.username.trim())
             .putString("turn_pass", settings.turn.credential)
             .putBoolean("auto_accept", settings.autoAccept)
+            .putString("hs_ssid", settings.preferredHotspotSsid.trim().take(32).ifEmpty { "NATBeam-Hotspot" })
+            .putString("hs_password", settings.preferredHotspotPassword.take(63))
             .apply()
     }
 

@@ -8,7 +8,9 @@ import {
   buildRtcConfig,
   canProcessBinaryChunk,
   canProcessControlMessage,
+  canonicalHostPayload,
   canonicalizeWssUrl,
+  chunkAadBytes,
   computeChunkSize,
   decodeDirectSignal,
   detectClient,
@@ -20,6 +22,7 @@ import {
   generateRoomCode,
   generateUuid,
   getRandomBytes,
+  isHostControlKind,
   mergeTrackers,
   normalizeRoomCode,
   packBinaryChunk,
@@ -32,17 +35,25 @@ import {
 import {
   aesGcmDecrypt,
   aesGcmEncrypt,
-  computeSasWords,
+  computePairwiseSasWords,
   decryptControlMessage,
   deriveInfoHashBinary,
   encryptControlMessage,
+  exportIdentityPrivateJwk,
+  generateIdentityKeypair,
   generateRoomKeyB64u,
   importAes256Key,
+  importIdentityKeypairFromJwk,
   sha256Hex,
+  signPayloadBytes,
+  verifyPayloadBytes,
+  type IdentityKeyPair,
 } from './crypto';
 import {
   isFeedCacheFresh,
   loadCachedFeed,
+  loadPersistedHostIdentity,
+  persistHostIdentity,
   persistHostRoom,
   saveCachedFeed,
 } from './settings';
@@ -54,10 +65,17 @@ import type {
   NoticeBanner,
   PeerInfo,
   SharedNote,
+  SignedHostFields,
   TrackerEntry,
   TrackerStatus,
   TransferItem,
 } from './types';
+
+const HEARTBEAT_INTERVAL_MS = 8000;
+const PEER_IDLE_TIMEOUT_MS = 22000;
+const UNVERIFIED_TIMEOUT_MS = 10000;
+const TRACKER_RECONNECT_INTERVAL_MS = 20000;
+const TRACKER_REANNOUNCE_INTERVAL_MS = 45000;
 
 interface IncomingRecord {
   peerId: string;
@@ -84,15 +102,21 @@ interface ActiveSendRecord {
 }
 
 interface PeerConnectionRecord extends PeerInfo {
+  instanceId: string;
   pc: RTCPeerConnection;
   dc: RTCDataChannel;
+  connectedAt: number;
+  lastPingSentAt: number;
+  lastHostSeq: number;
 }
 
 export interface EngineSnapshot {
   room: string;
   keyRaw: string;
+  hostPub: string;
   sasWords: string[];
   isHost: boolean;
+  sessionClosed: boolean;
   blockedReason: BlockedReason;
   peers: PeerInfo[];
   transfers: TransferItem[];
@@ -163,8 +187,12 @@ export class NatBeamEngine {
   private room = '';
   private keyRaw = '';
   private aesKey: CryptoKey | null = null;
-  private sasWords: string[] = [];
+  private identity: IdentityKeyPair | null = null;
+  private identityPrivJwk: JsonWebKey | null = null;
+  private pinnedHostPub = '';
+  private hostSeq = 0;
   private isHost = true;
+  private sessionClosed = false;
   private roomCreatedAt = Date.now();
   private blockedReason: BlockedReason = '';
   private notice: NoticeBanner | null = null;
@@ -172,7 +200,9 @@ export class NatBeamEngine {
   private directSignalStatus = '';
 
   private swarmGen = 0;
-  private sockets: WebSocket[] = [];
+  private currentInfoHash = '';
+  private trackerSockets = new Map<string, WebSocket>();
+  private trackerOpenedAt = new Map<string, number>();
   private pendingOffers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel }>();
   private peers = new Map<string, PeerConnectionRecord>();
   private trackerUrls: string[] = [];
@@ -188,6 +218,28 @@ export class NatBeamEngine {
   private notes: SharedNote[] = [];
   private manualPc: RTCPeerConnection | null = null;
   private wakeLock: WakeLockSentinel | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private trackerHealthTimer: ReturnType<typeof setInterval> | null = null;
+  private lastAnnounceAt = 0;
+  private lastWakeReconnectAt = 0;
+
+  private readonly onVisibilityOrFocus = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (this.sessionClosed || !this.room || !this.aesKey) return;
+    const now = Date.now();
+    if (now - this.lastWakeReconnectAt < 2500) return;
+    this.lastWakeReconnectAt = now;
+    this.reconnectDeadTrackers(true);
+  };
+
+  private readonly onOnline = () => {
+    if (this.sessionClosed || !this.room || !this.aesKey) return;
+    this.reconnectDeadTrackers(true);
+  };
+
+  private readonly onPageHide = () => {
+    this.sendByeToAll('tab_closed');
+  };
 
   constructor(initialSettings: AppSettings) {
     this.settings = initialSettings;
@@ -195,6 +247,17 @@ export class NatBeamEngine {
     this.feedUrls = cached.urls;
     this.feedUpdatedAt = cached.updatedAt;
     this.trackerUrls = mergeTrackers(this.settings.customTrackers, this.feedUrls);
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('focus', this.onVisibilityOrFocus);
+      window.addEventListener('online', this.onOnline);
+      window.addEventListener('pagehide', this.onPageHide);
+      window.addEventListener('beforeunload', this.onPageHide);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityOrFocus);
+    }
+    this.startTimers();
   }
 
   public subscribe(listener: Listener): () => void {
@@ -220,9 +283,10 @@ export class NatBeamEngine {
     }));
 
     const peerList: PeerInfo[] = Array.from(this.peers.values()).map(
-      ({ pc: _pc, dc: _dc, ...info }) => info,
+      ({ pc: _pc, dc: _dc, instanceId: _iid, connectedAt: _cat, lastPingSentAt: _lp, lastHostSeq: _lhs, ...info }) => info,
     );
 
+    const primaryPeer = peerList.find((p) => p.verified && p.sasWords) ?? null;
     const transferList = Array.from(this.transfers.values()).sort(
       (a, b) => b.updatedAt - a.updatedAt,
     );
@@ -230,8 +294,10 @@ export class NatBeamEngine {
     return {
       room: this.room,
       keyRaw: this.keyRaw,
-      sasWords: this.sasWords,
+      hostPub: this.isHost ? (this.identity?.pubB64u ?? '') : this.pinnedHostPub,
+      sasWords: primaryPeer?.sasWords ?? [],
       isHost: this.isHost,
+      sessionClosed: this.sessionClosed,
       blockedReason: this.blockedReason,
       peers: peerList,
       transfers: transferList,
@@ -255,8 +321,8 @@ export class NatBeamEngine {
     this.settings = next;
     this.trackerUrls = mergeTrackers(this.settings.customTrackers, this.feedUrls);
     this.emit();
-    if (reconnectTrackers && this.room && this.keyRaw) {
-      void this.startSwarm(this.room, this.keyRaw, this.isHost);
+    if (reconnectTrackers && !this.sessionClosed && this.room && this.keyRaw) {
+      void this.startSwarm(this.room, this.keyRaw, this.isHost, this.pinnedHostPub || null);
     }
   }
 
@@ -270,9 +336,15 @@ export class NatBeamEngine {
     this.emit();
   }
 
-  public async startSwarm(roomCode: string, keyB64u?: string, asHost?: boolean): Promise<void> {
+  public async startSwarm(
+    roomCode: string,
+    keyB64u?: string,
+    asHost?: boolean,
+    pinnedHostPub?: string | null,
+  ): Promise<void> {
     this.stopConnections();
     this.cleanupEphemeralTransfers();
+    this.sessionClosed = false;
 
     if (typeof asHost === 'boolean') {
       this.isHost = asHost;
@@ -284,10 +356,33 @@ export class NatBeamEngine {
     this.room = normalizeRoomCode(roomCode || generateRoomCode());
     this.keyRaw = keyB64u?.trim() || generateRoomKeyB64u();
 
+    // Load or generate ECDSA P-256 identity keypair.
+    try {
+      const saved = this.isHost ? loadPersistedHostIdentity() : null;
+      if (saved && saved.room === this.room) {
+        this.identity = await importIdentityKeypairFromJwk(saved.privJwk, saved.pubB64u);
+        this.identityPrivJwk = saved.privJwk;
+        this.hostSeq = Math.max(this.hostSeq, saved.seq);
+      } else {
+        this.identity = await generateIdentityKeypair();
+        this.identityPrivJwk = await exportIdentityPrivateJwk(this.identity.privateKey);
+        if (this.isHost) {
+          this.hostSeq = 0;
+        }
+      }
+    } catch {
+      this.identity = null;
+      this.identityPrivJwk = null;
+    }
+
     if (this.isHost) {
+      this.pinnedHostPub = this.identity?.pubB64u ?? '';
       persistHostRoom(this.room);
+      this.persistCurrentHostIdentity();
     } else {
+      this.pinnedHostPub = pinnedHostPub?.trim() || '';
       persistHostRoom(null);
+      persistHostIdentity(null);
     }
 
     this.updateAddressBar();
@@ -296,7 +391,6 @@ export class NatBeamEngine {
 
     try {
       this.aesKey = await importAes256Key(this.keyRaw);
-      this.sasWords = await computeSasWords(this.room, this.keyRaw);
     } catch (err) {
       this.aesKey = null;
       this.notice = {
@@ -328,6 +422,7 @@ export class NatBeamEngine {
     let infoHash = '';
     try {
       infoHash = await deriveInfoHashBinary(this.room);
+      this.currentInfoHash = infoHash;
     } catch {
       this.notice = {
         id: generateUuid(),
@@ -340,158 +435,236 @@ export class NatBeamEngine {
     }
 
     const currentGen = ++this.swarmGen;
-    const opened = new Set<string>();
-
-    const openTracker = (url: string) => {
-      if (currentGen !== this.swarmGen || opened.has(url)) return;
-      opened.add(url);
-      this.trackerStatuses.set(url, 'connecting');
-      this.emit();
-
-      const t0 = Date.now();
-      let ws: WebSocket;
-      try {
-        ws = new WebSocket(url);
-      } catch {
-        this.trackerStatuses.set(url, 'error');
-        this.emit();
-        return;
-      }
-      this.sockets.push(ws);
-
-      const timer = setTimeout(() => {
-        if (ws.readyState === WebSocket.CONNECTING) {
-          this.trackerStatuses.set(url, 'timeout');
-          this.emit();
-          try {
-            ws.close();
-          } catch {
-            // ignore
-          }
-        }
-      }, 8000);
-
-      ws.onopen = async () => {
-        clearTimeout(timer);
-        if (currentGen !== this.swarmGen) {
-          ws.close();
-          return;
-        }
-        this.trackerLatencies.set(url, Math.max(1, Date.now() - t0));
-        this.trackerStatuses.set(url, 'connected');
-        this.emit();
-
-        if (typeof RTCPeerConnection === 'undefined') return;
-        try {
-          const rtcConfig = buildRtcConfig(this.settings.turn);
-          const offers: Array<{ offer_id: string; offer: RTCSessionDescriptionInit }> = [];
-          for (let i = 0; i < 2; i++) {
-            const oid = toLatin1BinaryString(getRandomBytes(20));
-            const pc = new RTCPeerConnection(rtcConfig);
-            const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
-            this.pendingOffers.set(oid, { pc, dc });
-            await pc.setLocalDescription(await pc.createOffer());
-            await waitIceComplete(pc, 1500);
-            if (pc.localDescription) {
-              offers.push({
-                offer_id: oid,
-                offer: { type: 'offer', sdp: pc.localDescription.sdp },
-              });
-            }
-          }
-          if (ws.readyState === WebSocket.OPEN && offers.length > 0) {
-            ws.send(
-              JSON.stringify({
-                action: 'announce',
-                info_hash: infoHash,
-                peer_id: this.myPeerId,
-                numwant: 5,
-                uploaded: 0,
-                downloaded: 0,
-                left: 1,
-                offers,
-              }),
-            );
-          }
-        } catch {
-          // Ignore individual offer failure
-        }
-      };
-
-      ws.onerror = () => {
-        clearTimeout(timer);
-        if (currentGen !== this.swarmGen) return;
-        this.trackerStatuses.set(url, 'error');
-        this.emit();
-      };
-
-      ws.onclose = () => {
-        clearTimeout(timer);
-        if (currentGen !== this.swarmGen) return;
-        const current = this.trackerStatuses.get(url);
-        if (current !== 'error' && current !== 'timeout') {
-          this.trackerStatuses.set(url, 'closed');
-        }
-        this.emit();
-      };
-
-      ws.onmessage = async (event) => {
-        if (currentGen !== this.swarmGen) return;
-        let msg: {
-          peer_id?: string;
-          offer_id?: string;
-          offer?: RTCSessionDescriptionInit;
-          answer?: RTCSessionDescriptionInit;
-        };
-        try {
-          msg = JSON.parse(String(event.data));
-        } catch {
-          return;
-        }
-        if (!msg || msg.peer_id === this.myPeerId) return;
-        try {
-          if (msg.offer && msg.offer_id && msg.peer_id && !this.peers.has(msg.peer_id)) {
-            const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
-            pc.ondatachannel = (ev) => this.bindDataChannel(msg.peer_id!, pc, ev.channel);
-            await pc.setRemoteDescription(msg.offer);
-            await pc.setLocalDescription(await pc.createAnswer());
-            await waitIceComplete(pc, 1500);
-            if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
-              ws.send(
-                JSON.stringify({
-                  action: 'announce',
-                  info_hash: infoHash,
-                  peer_id: this.myPeerId,
-                  to_peer_id: msg.peer_id,
-                  offer_id: msg.offer_id,
-                  numwant: 0,
-                  answer: { type: 'answer', sdp: pc.localDescription.sdp },
-                }),
-              );
-            }
-          } else if (msg.answer && msg.offer_id && msg.peer_id) {
-            const pending = this.pendingOffers.get(msg.offer_id);
-            if (!pending) return;
-            this.pendingOffers.delete(msg.offer_id);
-            this.bindDataChannel(msg.peer_id, pending.pc, pending.dc);
-            await pending.pc.setRemoteDescription(msg.answer);
-          }
-        } catch {
-          // Ignore malformed signaling packets
-        }
-      };
-    };
-
+    this.lastAnnounceAt = Date.now();
     for (const url of this.trackerUrls) {
-      openTracker(url);
+      this.openTracker(url, currentGen, infoHash);
     }
 
     void this.syncLiveTrackers(false).then((updated) => {
       if (!updated || currentGen !== this.swarmGen) return;
       for (const url of this.trackerUrls) {
-        openTracker(url);
+        if (!this.trackerSockets.has(url)) {
+          this.openTracker(url, currentGen, infoHash);
+        }
       }
     });
+  }
+
+  private persistCurrentHostIdentity(): void {
+    if (!this.isHost || !this.identity || !this.identityPrivJwk || !this.room) return;
+    persistHostIdentity({
+      room: this.room,
+      privJwk: this.identityPrivJwk,
+      pubB64u: this.identity.pubB64u,
+      seq: this.hostSeq,
+    });
+  }
+
+  private openTracker(url: string, currentGen: number, infoHash: string): void {
+    if (currentGen !== this.swarmGen || this.sessionClosed) return;
+    const existing = this.trackerSockets.get(url);
+    if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+
+    this.trackerStatuses.set(url, 'connecting');
+    this.emit();
+
+    const t0 = Date.now();
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(url);
+    } catch {
+      this.trackerStatuses.set(url, 'error');
+      this.emit();
+      return;
+    }
+    this.trackerSockets.set(url, ws);
+    this.trackerOpenedAt.set(url, t0);
+
+    const timer = setTimeout(() => {
+      if (ws.readyState === WebSocket.CONNECTING) {
+        this.trackerStatuses.set(url, 'timeout');
+        this.emit();
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    }, 8000);
+
+    ws.onopen = async () => {
+      clearTimeout(timer);
+      if (currentGen !== this.swarmGen) {
+        ws.close();
+        return;
+      }
+      this.trackerLatencies.set(url, Math.max(1, Date.now() - t0));
+      this.trackerStatuses.set(url, 'connected');
+      this.emit();
+      await this.announceOnSocket(ws, infoHash);
+    };
+
+    ws.onerror = () => {
+      clearTimeout(timer);
+      if (currentGen !== this.swarmGen) return;
+      this.trackerStatuses.set(url, 'error');
+      this.emit();
+    };
+
+    ws.onclose = () => {
+      clearTimeout(timer);
+      if (this.trackerSockets.get(url) === ws) {
+        this.trackerSockets.delete(url);
+      }
+      if (currentGen !== this.swarmGen) return;
+      const current = this.trackerStatuses.get(url);
+      if (current !== 'error' && current !== 'timeout') {
+        this.trackerStatuses.set(url, 'closed');
+      }
+      this.emit();
+    };
+
+    ws.onmessage = async (event) => {
+      if (currentGen !== this.swarmGen) return;
+      let msg: {
+        peer_id?: string;
+        offer_id?: string;
+        offer?: RTCSessionDescriptionInit;
+        answer?: RTCSessionDescriptionInit;
+      };
+      try {
+        msg = JSON.parse(String(event.data));
+      } catch {
+        return;
+      }
+      if (!msg || msg.peer_id === this.myPeerId) return;
+      try {
+        if (msg.offer && msg.offer_id && msg.peer_id && !this.peers.has(msg.peer_id)) {
+          const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
+          pc.ondatachannel = (ev) => this.bindDataChannel(msg.peer_id!, pc, ev.channel);
+          await pc.setRemoteDescription(msg.offer);
+          await pc.setLocalDescription(await pc.createAnswer());
+          await waitIceComplete(pc, 1500);
+          if (ws.readyState === WebSocket.OPEN && pc.localDescription) {
+            ws.send(
+              JSON.stringify({
+                action: 'announce',
+                info_hash: infoHash,
+                peer_id: this.myPeerId,
+                to_peer_id: msg.peer_id,
+                offer_id: msg.offer_id,
+                numwant: 0,
+                answer: { type: 'answer', sdp: pc.localDescription.sdp },
+              }),
+            );
+          }
+        } else if (msg.answer && msg.offer_id && msg.peer_id) {
+          const pending = this.pendingOffers.get(msg.offer_id);
+          if (!pending) return;
+          this.pendingOffers.delete(msg.offer_id);
+          this.bindDataChannel(msg.peer_id, pending.pc, pending.dc);
+          await pending.pc.setRemoteDescription(msg.answer);
+        }
+      } catch {
+        // Ignore malformed signaling packets
+      }
+    };
+  }
+
+  private async announceOnSocket(ws: WebSocket, infoHash: string): Promise<void> {
+    if (typeof RTCPeerConnection === 'undefined' || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      const rtcConfig = buildRtcConfig(this.settings.turn);
+      const offers: Array<{ offer_id: string; offer: RTCSessionDescriptionInit }> = [];
+      for (let i = 0; i < 2; i++) {
+        const oid = toLatin1BinaryString(getRandomBytes(20));
+        const pc = new RTCPeerConnection(rtcConfig);
+        const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
+        this.pendingOffers.set(oid, { pc, dc });
+        await pc.setLocalDescription(await pc.createOffer());
+        await waitIceComplete(pc, 1500);
+        if (pc.localDescription) {
+          offers.push({
+            offer_id: oid,
+            offer: { type: 'offer', sdp: pc.localDescription.sdp },
+          });
+        }
+      }
+      if (ws.readyState === WebSocket.OPEN && offers.length > 0) {
+        ws.send(
+          JSON.stringify({
+            action: 'announce',
+            info_hash: infoHash,
+            peer_id: this.myPeerId,
+            numwant: 5,
+            uploaded: 0,
+            downloaded: 0,
+            left: 1,
+            offers,
+          }),
+        );
+      }
+    } catch {
+      // Ignore individual offer failure
+    }
+  }
+
+  private reconnectDeadTrackers(forceReannounce = false): void {
+    if (this.sessionClosed || !this.currentInfoHash || typeof WebSocket === 'undefined') return;
+    const now = Date.now();
+    for (const url of this.trackerUrls) {
+      const ws = this.trackerSockets.get(url);
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        this.openTracker(url, this.swarmGen, this.currentInfoHash);
+      } else if (
+        forceReannounce &&
+        ws.readyState === WebSocket.OPEN &&
+        now - this.lastAnnounceAt > TRACKER_REANNOUNCE_INTERVAL_MS / 2
+      ) {
+        void this.announceOnSocket(ws, this.currentInfoHash);
+      }
+    }
+    if (forceReannounce || now - this.lastAnnounceAt >= TRACKER_REANNOUNCE_INTERVAL_MS) {
+      this.lastAnnounceAt = now;
+      if (!forceReannounce) {
+        for (const ws of this.trackerSockets.values()) {
+          if (ws.readyState === WebSocket.OPEN) {
+            void this.announceOnSocket(ws, this.currentInfoHash);
+          }
+        }
+      }
+    }
+  }
+
+  private startTimers(): void {
+    if (this.heartbeatTimer || this.trackerHealthTimer) return;
+    this.heartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [id, peer] of Array.from(this.peers.entries())) {
+        if (peer.dc.readyState !== 'open') {
+          this.removePeer(id);
+          continue;
+        }
+        if (!peer.verified && now - peer.connectedAt > UNVERIFIED_TIMEOUT_MS) {
+          this.removePeer(id);
+          continue;
+        }
+        if (now - peer.lastSeenAt > PEER_IDLE_TIMEOUT_MS) {
+          this.removePeer(id);
+          continue;
+        }
+        peer.lastPingSentAt = now;
+        void this.sendControl(peer.dc, { kind: 'ping', ts: now });
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+
+    this.trackerHealthTimer = setInterval(() => {
+      if (this.sessionClosed || !this.currentInfoHash) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      this.reconnectDeadTrackers(false);
+    }, TRACKER_RECONNECT_INTERVAL_MS);
   }
 
   public async syncLiveTrackers(force: boolean): Promise<boolean> {
@@ -526,24 +699,110 @@ export class NatBeamEngine {
 
   public requestRejoin(): void {
     this.blockedReason = '';
-    void this.startSwarm(this.room, this.keyRaw, false);
+    void this.startSwarm(this.room, this.keyRaw, false, this.pinnedHostPub || null);
   }
 
   public retryTrackers(): void {
-    void this.startSwarm(this.room, this.keyRaw, this.isHost);
+    if (this.sessionClosed) return;
+    this.lastAnnounceAt = 0;
+    void this.startSwarm(this.room, this.keyRaw, this.isHost, this.pinnedHostPub || null);
+  }
+
+  public endSession(): void {
+    this.sendByeToAll('session_ended');
+    this.sessionClosed = true;
+    this.stopConnections();
+    this.cleanupEphemeralTransfers();
+    this.transfers.clear();
+    this.notes = [];
+    this.aesKey = null;
+    this.keyRaw = '';
+    this.room = '';
+    this.pinnedHostPub = '';
+    this.identity = null;
+    this.identityPrivJwk = null;
+    this.directSignalOut = '';
+    this.directSignalStatus = '';
+    this.blockedReason = '';
+    this.notice = null;
+    this.currentInfoHash = '';
+    persistHostRoom(null);
+    persistHostIdentity(null);
+    if (typeof location !== 'undefined' && (location.protocol === 'http:' || location.protocol === 'https:')) {
+      try {
+        history.replaceState(null, '', location.pathname);
+      } catch {
+        // ignore
+      }
+    }
+    this.emit();
+  }
+
+  public startNewSession(): void {
+    const newRoom = generateRoomCode();
+    const newKey = generateRoomKeyB64u();
+    void this.startSwarm(newRoom, newKey, true, null);
+  }
+
+  public disconnectPeer(peerId: string): void {
+    const peer = this.peers.get(peerId);
+    if (!peer) return;
+    if (this.isHost) {
+      this.kickPeer(peerId);
+      return;
+    }
+    this.cancelTransfersForPeer(peerId);
+    if (peer.dc.readyState === 'open') {
+      void this.sendControl(peer.dc, { kind: 'bye', reason: 'disconnect' }).finally(() => {
+        setTimeout(() => this.removePeer(peerId), 100);
+      });
+    } else {
+      this.removePeer(peerId);
+    }
+  }
+
+  private async buildSignedHostFields(
+    kind: 'host:approved' | 'host:declined' | 'host:kicked',
+    targetInstanceId: string,
+  ): Promise<SignedHostFields | null> {
+    if (!this.isHost || !this.identity) return null;
+    this.hostSeq += 1;
+    this.persistCurrentHostIdentity();
+    const issuedAt = Date.now();
+    const payload = canonicalHostPayload(
+      kind,
+      this.room,
+      this.identity.pubB64u,
+      targetInstanceId,
+      this.hostSeq,
+      issuedAt,
+    );
+    const sig = await signPayloadBytes(this.identity.privateKey, payload);
+    return {
+      room: this.room,
+      hostPub: this.identity.pubB64u,
+      targetInstanceId,
+      seq: this.hostSeq,
+      issuedAt,
+      sig,
+    };
   }
 
   public acceptPeer(peerId: string): void {
     const peer = this.peers.get(peerId);
-    if (!peer || !this.isHost || !peer.verified) return;
+    if (!peer || !this.isHost || !peer.verified || !peer.instanceId) return;
     peer.admission = 'approved';
     this.emit();
-    void this.sendControl(peer.dc, {
-      kind: 'host:approved',
-      name: this.settings.deviceName,
-      deviceType: this.selfClient.deviceType,
-      os: this.selfClient.os,
-      browser: this.selfClient.browser,
+    void this.buildSignedHostFields('host:approved', peer.instanceId).then((fields) => {
+      if (!fields) return;
+      return this.sendControl(peer.dc, {
+        kind: 'host:approved',
+        name: this.settings.deviceName,
+        deviceType: this.selfClient.deviceType,
+        os: this.selfClient.os,
+        browser: this.selfClient.browser,
+        ...fields,
+      });
     });
     void this.refreshPeerStats(peerId);
     setTimeout(() => void this.refreshPeerStats(peerId), 1000);
@@ -552,19 +811,22 @@ export class NatBeamEngine {
   public declinePeer(peerId: string): void {
     const peer = this.peers.get(peerId);
     if (!peer || !this.isHost) return;
+    const targetInstanceId = peer.instanceId;
     this.peers.delete(peerId);
     this.emit();
-    if (peer.dc.readyState === 'open') {
-      void this.sendControl(peer.dc, { kind: 'host:declined' }).finally(() => {
-        setTimeout(() => {
-          try {
-            peer.dc.close();
-            peer.pc.close();
-          } catch {
-            // ignore
-          }
-        }, 120);
-      });
+    if (peer.dc.readyState === 'open' && targetInstanceId) {
+      void this.buildSignedHostFields('host:declined', targetInstanceId)
+        .then((fields) => (fields ? this.sendControl(peer.dc, { kind: 'host:declined', ...fields }) : undefined))
+        .finally(() => {
+          setTimeout(() => {
+            try {
+              peer.dc.close();
+              peer.pc.close();
+            } catch {
+              // ignore
+            }
+          }, 120);
+        });
     } else {
       try {
         peer.pc.close();
@@ -577,20 +839,23 @@ export class NatBeamEngine {
   public kickPeer(peerId: string): void {
     const peer = this.peers.get(peerId);
     if (!peer || !this.isHost) return;
+    const targetInstanceId = peer.instanceId;
     this.cancelTransfersForPeer(peerId);
     this.peers.delete(peerId);
     this.emit();
-    if (peer.dc.readyState === 'open') {
-      void this.sendControl(peer.dc, { kind: 'host:kicked' }).finally(() => {
-        setTimeout(() => {
-          try {
-            peer.dc.close();
-            peer.pc.close();
-          } catch {
-            // ignore
-          }
-        }, 120);
-      });
+    if (peer.dc.readyState === 'open' && targetInstanceId) {
+      void this.buildSignedHostFields('host:kicked', targetInstanceId)
+        .then((fields) => (fields ? this.sendControl(peer.dc, { kind: 'host:kicked', ...fields }) : undefined))
+        .finally(() => {
+          setTimeout(() => {
+            try {
+              peer.dc.close();
+              peer.pc.close();
+            } catch {
+              // ignore
+            }
+          }, 120);
+        });
     } else {
       try {
         peer.pc.close();
@@ -672,7 +937,6 @@ export class NatBeamEngine {
     });
 
     try {
-      // Adaptive chunk size: 192 KB when maxMessageSize >= 256 KB, safe 64 KB fallback.
       let minMaxMsg: number | null = null;
       for (const pid of targetIds) {
         const peer = this.peers.get(pid);
@@ -705,7 +969,6 @@ export class NatBeamEngine {
         });
       }
 
-      // Compute SHA-256 concurrently in the background without pausing chunk 0.
       const shaPromise =
         file.size <= 256 * 1024 * 1024
           ? file.arrayBuffer().then((buf) => sha256Hex(buf)).catch(() => '')
@@ -726,11 +989,12 @@ export class NatBeamEngine {
           const end = Math.min(file.size, start + chunkSize);
           const iv = getRandomBytes(12);
           const key = this.aesKey;
+          const aad = chunkAadBytes(id, index);
           tasks.push(
             file
               .slice(start, end)
               .arrayBuffer()
-              .then((ab) => aesGcmEncrypt(key, iv, new Uint8Array(ab)))
+              .then((ab) => aesGcmEncrypt(key, iv, new Uint8Array(ab), aad))
               .then((ct) => ({ end, packet: packBinaryChunk(id, index, iv, ct) })),
           );
         }
@@ -864,6 +1128,30 @@ export class NatBeamEngine {
     }
   }
 
+  public saveAndClearFile(id: string): void {
+    const existing = this.transfers.get(id);
+    const url = this.blobUrls.get(id);
+    if (existing && url) {
+      this.triggerDownload(url, existing.name);
+      // Delay revoking briefly so the browser initiates the download cleanly.
+      setTimeout(() => {
+        this.revokeBlob(id);
+        const cur = this.transfers.get(id);
+        if (!cur) return;
+        this.upsertTransfer({
+          ...cur,
+          status: 'saved',
+          detail: `${formatBytes(cur.size)} · Saved & cleared from memory`,
+          blobUrl: undefined,
+          canCancel: false,
+          canSave: false,
+          canDiscard: false,
+          updatedAt: Date.now(),
+        });
+      }, 600);
+    }
+  }
+
   public discardReceivedFile(id: string): void {
     this.revokeBlob(id);
     const existing = this.transfers.get(id);
@@ -871,7 +1159,7 @@ export class NatBeamEngine {
     this.upsertTransfer({
       ...existing,
       status: 'discarded',
-      detail: `${formatBytes(existing.size)} · Cleared from memory`,
+      detail: `${formatBytes(existing.size)} · Memory freed`,
       blobUrl: undefined,
       canCancel: false,
       canSave: false,
@@ -880,11 +1168,25 @@ export class NatBeamEngine {
     });
   }
 
+  public clearFinishedTransfers(): void {
+    const activeStatuses = new Set(['starting', 'active', 'verifying']);
+    for (const [id, item] of Array.from(this.transfers.entries())) {
+      if (!activeStatuses.has(item.status)) {
+        this.revokeBlob(id);
+        this.transfers.delete(id);
+      }
+    }
+    this.emit();
+  }
+
   public async createDirectOffer(): Promise<void> {
     if (typeof RTCPeerConnection === 'undefined') {
       this.directSignalStatus = 'WebRTC unavailable in this browser';
       this.emit();
       return;
+    }
+    if (this.sessionClosed) {
+      this.startNewSession();
     }
     if (this.manualPc) {
       try {
@@ -897,6 +1199,15 @@ export class NatBeamEngine {
     this.directSignalStatus = 'Gathering candidates…';
     this.emit();
     try {
+      this.isHost = true;
+      if (!this.identity) {
+        this.identity = await generateIdentityKeypair();
+        this.identityPrivJwk = await exportIdentityPrivateJwk(this.identity.privateKey);
+      }
+      this.pinnedHostPub = this.identity.pubB64u;
+      persistHostRoom(this.room);
+      this.persistCurrentHostIdentity();
+
       const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
       this.manualPc = pc;
       const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
@@ -904,8 +1215,12 @@ export class NatBeamEngine {
       await pc.setLocalDescription(await pc.createOffer());
       await waitIceComplete(pc, 1500);
       if (!pc.localDescription?.sdp) throw new Error('Empty SDP offer');
-      this.directSignalOut = encodeDirectSignal('NB1', pc.localDescription.sdp);
-      this.directSignalStatus = 'Send this Offer (NB1) to Device 2';
+      this.directSignalOut = encodeDirectSignal('NB1', pc.localDescription.sdp, {
+        room: this.room,
+        key: this.keyRaw,
+        hostPub: this.identity.pubB64u,
+      });
+      this.directSignalStatus = 'Send this Offer (NB1) to Device 2 — includes room & encrypted key';
     } catch {
       this.directSignalStatus = 'Could not create Offer';
     }
@@ -921,8 +1236,26 @@ export class NatBeamEngine {
         return;
       }
       if (parsed.kind === 'NB1') {
+        this.sessionClosed = false;
         this.isHost = false;
         persistHostRoom(null);
+        persistHostIdentity(null);
+
+        // Adopt room, encryption key, and pinned host identity directly from NB1 offer.
+        if (parsed.room) this.room = parsed.room;
+        if (parsed.key) {
+          this.keyRaw = parsed.key;
+          this.aesKey = await importAes256Key(parsed.key);
+        }
+        if (parsed.hostPub) {
+          this.pinnedHostPub = parsed.hostPub;
+        }
+        if (!this.identity) {
+          this.identity = await generateIdentityKeypair();
+          this.identityPrivJwk = await exportIdentityPrivateJwk(this.identity.privateKey);
+        }
+        this.updateAddressBar();
+
         const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
         this.manualPc = pc;
         pc.ondatachannel = (ev) =>
@@ -931,7 +1264,9 @@ export class NatBeamEngine {
         await pc.setLocalDescription(await pc.createAnswer());
         await waitIceComplete(pc, 1500);
         if (!pc.localDescription?.sdp) throw new Error('Empty SDP answer');
-        this.directSignalOut = encodeDirectSignal('NB2', pc.localDescription.sdp);
+        this.directSignalOut = encodeDirectSignal('NB2', pc.localDescription.sdp, {
+          guestPub: this.identity?.pubB64u ?? undefined,
+        });
         this.directSignalStatus = 'Send this Answer (NB2) back to Device 1';
       } else if (parsed.kind === 'NB2' && this.manualPc) {
         await this.manualPc.setRemoteDescription({ type: 'answer', sdp: parsed.sdp });
@@ -946,6 +1281,24 @@ export class NatBeamEngine {
   }
 
   public dispose(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.trackerHealthTimer) {
+      clearInterval(this.trackerHealthTimer);
+      this.trackerHealthTimer = null;
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('focus', this.onVisibilityOrFocus);
+      window.removeEventListener('online', this.onOnline);
+      window.removeEventListener('pagehide', this.onPageHide);
+      window.removeEventListener('beforeunload', this.onPageHide);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityOrFocus);
+    }
+    this.sendByeToAll('dispose');
     this.stopConnections();
     this.cleanupEphemeralTransfers();
     this.dropWakeLock();
@@ -955,6 +1308,46 @@ export class NatBeamEngine {
     return Array.from(this.peers.values()).filter(
       (p) => p.verified && p.admission === 'approved' && p.dc.readyState === 'open',
     );
+  }
+
+  private sendByeToAll(reason: string): void {
+    for (const peer of this.peers.values()) {
+      if (peer.dc.readyState === 'open') {
+        void this.sendControl(peer.dc, { kind: 'bye', reason });
+      }
+    }
+  }
+
+  private removePeer(remoteId: string): void {
+    const peer = this.peers.get(remoteId);
+    if (!peer) return;
+    this.cancelTransfersForPeer(remoteId);
+    this.peers.delete(remoteId);
+    try {
+      peer.dc.onclose = null;
+      peer.dc.close();
+      peer.pc.close();
+    } catch {
+      // ignore
+    }
+    this.emit();
+  }
+
+  private deduplicateByInstanceId(keepId: string, instanceId: string): void {
+    if (!instanceId) return;
+    const incoming = this.peers.get(keepId);
+    if (!incoming) return;
+    for (const [otherId, other] of Array.from(this.peers.entries())) {
+      if (otherId === keepId) continue;
+      if (other.instanceId === instanceId) {
+        // Prefer keeping an already approved connection over a fresh duplicate.
+        if (other.admission === 'approved' && incoming.admission !== 'approved') {
+          this.removePeer(keepId);
+          return;
+        }
+        this.removePeer(otherId);
+      }
+    }
   }
 
   private bindDataChannel(remoteId: string, pc: RTCPeerConnection, dc: RTCDataChannel): void {
@@ -968,7 +1361,11 @@ export class NatBeamEngine {
     let iceRestarted = false;
     pc.oniceconnectionstatechange = () => {
       const state = pc.iceConnectionState;
-      if ((state === 'disconnected' || state === 'failed') && !iceRestarted && pc.restartIce) {
+      if (state === 'closed' || state === 'failed') {
+        this.removePeer(remoteId);
+        return;
+      }
+      if (state === 'disconnected' && !iceRestarted && pc.restartIce) {
         iceRestarted = true;
         try {
           pc.restartIce();
@@ -977,13 +1374,22 @@ export class NatBeamEngine {
         }
       }
       if (state === 'connected' || state === 'completed') {
+        iceRestarted = false;
         void this.refreshPeerStats(remoteId);
       }
     };
 
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.removePeer(remoteId);
+      }
+    };
+
     dc.onopen = async () => {
+      const now = Date.now();
       this.peers.set(remoteId, {
         id: remoteId,
+        instanceId: '',
         pc,
         dc,
         name: 'Remote device',
@@ -999,6 +1405,12 @@ export class NatBeamEngine {
         admission: 'pending',
         remoteIsHost: false,
         transport: 'webrtc',
+        pub: null,
+        sasWords: null,
+        connectedAt: now,
+        lastSeenAt: now,
+        lastPingSentAt: 0,
+        lastHostSeq: 0,
       });
       this.emit();
       await this.sendControl(dc, {
@@ -1010,13 +1422,12 @@ export class NatBeamEngine {
         isHost: this.isHost,
         createdAt: this.roomCreatedAt,
         instanceId: this.myInstanceId,
+        pub: this.identity?.pubB64u ?? '',
       });
     };
 
     dc.onclose = () => {
-      this.cancelTransfersForPeer(remoteId);
-      this.peers.delete(remoteId);
-      this.emit();
+      this.removePeer(remoteId);
     };
 
     const earlyChunks = new Map<string, Uint8Array[]>();
@@ -1025,6 +1436,7 @@ export class NatBeamEngine {
     const processChunk = async (rawBytes: Uint8Array) => {
       const peer = this.peers.get(remoteId);
       if (!peer || !canProcessBinaryChunk(peer.admission, peer.verified) || !this.aesKey) return;
+      peer.lastSeenAt = Date.now();
       let unpacked;
       try {
         unpacked = unpackBinaryChunk(rawBytes);
@@ -1046,7 +1458,12 @@ export class NatBeamEngine {
 
       let plain: Uint8Array;
       try {
-        plain = await aesGcmDecrypt(this.aesKey, unpacked.iv, unpacked.ct);
+        plain = await aesGcmDecrypt(
+          this.aesKey,
+          unpacked.iv,
+          unpacked.ct,
+          chunkAadBytes(unpacked.id, unpacked.idx),
+        );
       } catch {
         rec.cancelled = true;
         rec.chunks.length = 0;
@@ -1054,7 +1471,7 @@ export class NatBeamEngine {
         this.updateTransferStatus(
           unpacked.id,
           'failed',
-          `${formatBytes(rec.size)} · Decryption failed`,
+          `${formatBytes(rec.size)} · Decryption/integrity check failed`,
           0,
           false,
         );
@@ -1157,56 +1574,165 @@ export class NatBeamEngine {
           return;
         }
 
+        peer.lastSeenAt = Date.now();
+
+        if (msg.kind === 'ping') {
+          void this.sendControl(dc, { kind: 'pong', ts: Number(msg.ts || Date.now()) });
+          return;
+        }
+
+        if (msg.kind === 'pong') {
+          const ts = Number(msg.ts || 0);
+          if (ts > 0) {
+            peer.rttMs = Math.max(1, Date.now() - ts);
+            this.emit();
+          }
+          return;
+        }
+
+        if (msg.kind === 'bye') {
+          this.removePeer(remoteId);
+          return;
+        }
+
         if (msg.kind === 'hello') {
+          const remotePub = String(msg.pub || '').trim();
+          const remoteInstanceId = String(msg.instanceId || '').trim();
+          if (!remotePub || !remoteInstanceId) {
+            this.removePeer(remoteId);
+            return;
+          }
           peer.name = String(msg.name || 'Remote device').slice(0, 40);
           peer.deviceType =
             msg.deviceType === 'mobile' || msg.deviceType === 'tablet' ? msg.deviceType : 'desktop';
           peer.os = String(msg.os || 'Unknown OS').slice(0, 24);
           peer.browser = String(msg.browser || 'Browser').slice(0, 24);
           peer.remoteIsHost = Boolean(msg.isHost);
+          peer.instanceId = remoteInstanceId;
+          peer.pub = remotePub;
           peer.verified = true;
 
+          if (this.identity?.pubB64u) {
+            peer.sasWords = await computePairwiseSasWords(
+              this.room,
+              this.identity.pubB64u,
+              remotePub,
+            );
+          }
+
+          // Deduplicate strictly by verified instanceId.
+          this.deduplicateByInstanceId(remoteId, remoteInstanceId);
+          if (!this.peers.has(remoteId)) return;
+
+          // Only tie-break when both claim host (never promote guest-guest!).
           const iAmHost = resolveHostTieBreaker(
             { isHost: this.isHost, createdAt: this.roomCreatedAt, instanceId: this.myInstanceId },
             {
               isHost: peer.remoteIsHost,
               createdAt: Number(msg.createdAt || Date.now()),
-              instanceId: String(msg.instanceId || ''),
+              instanceId: remoteInstanceId,
             },
           );
-          this.isHost = iAmHost;
-          persistHostRoom(this.isHost ? this.room : null);
+          if (this.isHost && !iAmHost) {
+            this.isHost = false;
+            persistHostRoom(null);
+            persistHostIdentity(null);
+          }
 
-          peer.admission = 'pending';
+          // If neither side is host (guest-to-guest discovery in a 3+ peer room), drop silently
+          // so guests only maintain a direct P2P channel with the authenticated Host.
+          if (!this.isHost && !peer.remoteIsHost) {
+            this.removePeer(remoteId);
+            return;
+          }
+
+          // If we have a pinned hostPub and this remote claims host with a different key, reject it.
+          if (!this.isHost && peer.remoteIsHost && this.pinnedHostPub && remotePub !== this.pinnedHostPub) {
+            this.notice = {
+              id: generateUuid(),
+              tone: 'error',
+              title: 'Host identity mismatch',
+              message: 'A peer claimed to be Host with a different cryptographic key than your invite link.',
+            };
+            this.removePeer(remoteId);
+            return;
+          }
+
+          peer.admission = peer.admission === 'approved' ? 'approved' : 'pending';
           this.emit();
 
-          if (this.isHost && this.settings.autoAccept) {
+          if (this.isHost && this.settings.autoAccept && peer.admission === 'pending') {
             this.acceptPeer(remoteId);
           }
           return;
         }
 
-        if (msg.kind === 'host:approved') {
-          this.isHost = false;
-          persistHostRoom(null);
-          peer.name = String(msg.name || peer.name).slice(0, 40);
-          peer.deviceType =
-            msg.deviceType === 'mobile' || msg.deviceType === 'tablet'
-              ? msg.deviceType
-              : peer.deviceType;
-          peer.os = String(msg.os || peer.os).slice(0, 24);
-          peer.browser = String(msg.browser || peer.browser).slice(0, 24);
-          peer.remoteIsHost = true;
-          peer.verified = true;
-          peer.admission = 'approved';
-          this.blockedReason = '';
-          this.emit();
-          void this.refreshPeerStats(remoteId);
-          setTimeout(() => void this.refreshPeerStats(remoteId), 1000);
-          return;
-        }
+        // Security rule: Host MUST IGNORE ALL incoming host:* control messages.
+        if (isHostControlKind(msg.kind)) {
+          if (this.isHost) return;
+          if (!peer.verified || !peer.pub) return;
+          const m = msg as ControlMessage & SignedHostFields;
+          if (
+            typeof m.sig !== 'string' ||
+            typeof m.hostPub !== 'string' ||
+            typeof m.room !== 'string' ||
+            typeof m.targetInstanceId !== 'string' ||
+            typeof m.seq !== 'number' ||
+            typeof m.issuedAt !== 'number'
+          ) {
+            return;
+          }
+          if (normalizeRoomCode(m.room) !== this.room) return;
+          if (m.targetInstanceId !== this.myInstanceId) return;
+          if (m.seq <= peer.lastHostSeq) return;
+          if (m.hostPub !== peer.pub) return;
+          if (this.pinnedHostPub && m.hostPub !== this.pinnedHostPub) return;
 
-        if (msg.kind === 'host:declined' || msg.kind === 'host:kicked') {
+          const ok = await verifyPayloadBytes(
+            m.hostPub,
+            canonicalHostPayload(
+              m.kind as 'host:approved' | 'host:declined' | 'host:kicked',
+              m.room,
+              m.hostPub,
+              m.targetInstanceId,
+              m.seq,
+              m.issuedAt,
+            ),
+            m.sig,
+          );
+          if (!ok) {
+            this.notice = {
+              id: generateUuid(),
+              tone: 'error',
+              title: 'Rejected forged host message',
+              message: 'Received an invalid host approval signature.',
+            };
+            this.emit();
+            return;
+          }
+
+          peer.lastHostSeq = m.seq;
+          if (!this.pinnedHostPub) {
+            this.pinnedHostPub = m.hostPub;
+          }
+
+          if (msg.kind === 'host:approved') {
+            peer.name = String(msg.name || peer.name).slice(0, 40);
+            peer.deviceType =
+              msg.deviceType === 'mobile' || msg.deviceType === 'tablet'
+                ? msg.deviceType
+                : peer.deviceType;
+            peer.os = String(msg.os || peer.os).slice(0, 24);
+            peer.browser = String(msg.browser || peer.browser).slice(0, 24);
+            peer.remoteIsHost = true;
+            peer.admission = 'approved';
+            this.blockedReason = '';
+            this.emit();
+            void this.refreshPeerStats(remoteId);
+            setTimeout(() => void this.refreshPeerStats(remoteId), 1000);
+            return;
+          }
+
           const reason: BlockedReason = msg.kind === 'host:kicked' ? 'kicked' : 'declined';
           this.cancelTransfersForPeer(remoteId);
           this.stopConnections();
@@ -1328,6 +1854,20 @@ export class NatBeamEngine {
     };
   }
 
+  private triggerDownload(url: string, fileName: string): void {
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } catch {
+      // User can tap Save manually
+    }
+  }
+
   private async finalizeIncoming(id: string, dc: RTCDataChannel): Promise<void> {
     const rec = this.incoming.get(id);
     if (!rec || rec.cancelled || rec.finalizing) return;
@@ -1373,17 +1913,13 @@ export class NatBeamEngine {
       this.blobUrls.set(id, url);
 
       let autoSaved = false;
-      try {
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = rec.name;
-        a.style.display = 'none';
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        autoSaved = true;
-      } catch {
-        // User can tap Save manually
+      if (this.settings.autoSaveFiles) {
+        try {
+          this.triggerDownload(url, rec.name);
+          autoSaved = true;
+        } catch {
+          // ignore
+        }
       }
 
       const baseLabel = useSha ? 'SHA-256 verified' : 'Verified (AES-GCM)';
@@ -1398,7 +1934,7 @@ export class NatBeamEngine {
         speedBps: 0,
         etaSec: null,
         status: autoSaved ? 'saved' : useSha ? 'verified' : 'verified_gcm',
-        detail: `${formatBytes(rec.size)} · ${autoSaved ? `${baseLabel} · saved` : baseLabel}`,
+        detail: `${formatBytes(rec.size)} · ${autoSaved ? `${baseLabel} · auto-saved (in memory)` : `${baseLabel} · waiting to save`}`,
         blobUrl: url,
         canCancel: false,
         canSave: true,
@@ -1463,7 +1999,7 @@ export class NatBeamEngine {
 
   private stopConnections(): void {
     this.swarmGen++;
-    for (const ws of this.sockets) {
+    for (const ws of this.trackerSockets.values()) {
       try {
         ws.onclose = null;
         ws.close();
@@ -1471,6 +2007,8 @@ export class NatBeamEngine {
         // ignore
       }
     }
+    this.trackerSockets.clear();
+    this.trackerOpenedAt.clear();
     for (const pending of this.pendingOffers.values()) {
       try {
         pending.pc.close();
@@ -1486,7 +2024,14 @@ export class NatBeamEngine {
         // ignore
       }
     }
-    this.sockets = [];
+    if (this.manualPc) {
+      try {
+        this.manualPc.close();
+      } catch {
+        // ignore
+      }
+      this.manualPc = null;
+    }
     this.pendingOffers.clear();
     this.peers.clear();
   }
@@ -1590,10 +2135,11 @@ export class NatBeamEngine {
     if (typeof location === 'undefined') return;
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
     try {
+      const hostPart = this.pinnedHostPub ? `&h=${encodeURIComponent(this.pinnedHostPub)}` : '';
       history.replaceState(
         null,
         '',
-        `?room=${encodeURIComponent(this.room)}#k=${encodeURIComponent(this.keyRaw)}`,
+        `?room=${encodeURIComponent(this.room)}#k=${encodeURIComponent(this.keyRaw)}${hostPart}`,
       );
     } catch {
       // ignore

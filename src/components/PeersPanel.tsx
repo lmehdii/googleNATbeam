@@ -8,7 +8,7 @@ interface PeersPanelProps {
   blockedReason: BlockedReason;
   onAcceptPeer: (peerId: string) => void;
   onDeclinePeer: (peerId: string) => void;
-  onKickPeer: (peerId: string) => void;
+  onDisconnectPeer: (peerId: string) => void;
 }
 
 export const PeersPanel: React.FC<PeersPanelProps> = ({
@@ -17,9 +17,11 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
   blockedReason,
   onAcceptPeer,
   onDeclinePeer,
-  onKickPeer,
+  onDisconnectPeer,
 }) => {
-  const approvedCount = peers.filter((p) => p.verified && p.admission === 'approved').length;
+  const verifiedPeers = peers.filter((p) => p.verified);
+  const handshakingCount = peers.length - verifiedPeers.length;
+  const approvedCount = verifiedPeers.filter((p) => p.admission === 'approved').length;
 
   return (
     <section
@@ -33,28 +35,21 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
         </span>
       </div>
 
-      {peers.length === 0 ? (
+      {verifiedPeers.length === 0 ? (
         <p className="text-xs leading-relaxed text-ink-tertiary">
           {blockedReason
             ? 'Disconnected from this room.'
-            : 'No verified peer connected yet. Identity, path, and latency appear only after key verification and host approval.'}
+            : handshakingCount > 0
+              ? 'Verifying peer key… Identity and path appear once approved.'
+              : 'No verified peer connected yet. Identity, path, and verification words appear only after key verification.'}
         </p>
       ) : (
         <ul className="divide-y divide-line">
-          {peers.map((peer) => {
-            if (!peer.verified) {
-              return (
-                <li key={peer.id} className="py-3 first:pt-1 last:pb-1">
-                  <div className="flex items-center justify-between gap-2 text-sm">
-                    <span className="text-ink-secondary">Completing handshake…</span>
-                    <span className="text-xs font-medium text-warn">Verifying key</span>
-                  </div>
-                  <p className="mt-1 text-xs text-ink-tertiary">
-                    Peer details stay hidden until the room encryption key is verified.
-                  </p>
-                </li>
-              );
-            }
+          {verifiedPeers.map((peer) => {
+            const sasLabel =
+              peer.sasWords && peer.sasWords.length >= 3
+                ? `${peer.sasWords[0]}-${peer.sasWords[1]}-${peer.sasWords[2]}`
+                : null;
 
             if (peer.admission === 'pending') {
               if (isHost) {
@@ -72,6 +67,11 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
                     <p className="mt-1 text-xs text-ink-secondary">
                       Key verified · approve to enable files and shared clipboard.
                     </p>
+                    {sasLabel && (
+                      <p className="mt-1.5 font-mono text-xs font-semibold text-ink">
+                        Verify: {sasLabel}
+                      </p>
+                    )}
                     <div className="mt-3 flex items-center gap-2">
                       <button
                         type="button"
@@ -98,8 +98,22 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
                     <span className="text-xs font-medium text-warn">Awaiting approval</span>
                   </div>
                   <p className="mt-1 text-xs text-ink-tertiary">
-                    Waiting for the host to accept your request to join.
+                    Waiting for the host to accept your request.
                   </p>
+                  {sasLabel && (
+                    <p className="mt-1.5 font-mono text-xs font-semibold text-ink">
+                      Verify: {sasLabel}
+                    </p>
+                  )}
+                  <div className="mt-2.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => onDisconnectPeer(peer.id)}
+                      className="min-h-[34px] rounded-lg border border-line bg-surface px-3 text-xs font-semibold text-ink-secondary hover:border-bad/30 hover:bg-bad-soft hover:text-bad cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </li>
               );
             }
@@ -127,6 +141,14 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
                 </div>
 
                 <dl className="mt-2 space-y-1 text-xs">
+                  {sasLabel && (
+                    <div className="flex justify-between gap-3">
+                      <dt className="text-ink-tertiary">Verify</dt>
+                      <dd className="text-right font-mono font-semibold text-ink">
+                        {sasLabel}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex justify-between gap-3">
                     <dt className="text-ink-tertiary">Device</dt>
                     <dd className="text-right font-mono text-ink-secondary">
@@ -157,17 +179,15 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
                   )}
                 </dl>
 
-                {isHost && (
-                  <div className="mt-3 flex justify-end">
-                    <button
-                      type="button"
-                      onClick={() => onKickPeer(peer.id)}
-                      className="min-h-[36px] rounded-lg border border-line bg-surface px-3 text-xs font-semibold text-ink-secondary transition-colors hover:border-bad/30 hover:bg-bad-soft hover:text-bad whitespace-nowrap cursor-pointer"
-                    >
-                      Disconnect
-                    </button>
-                  </div>
-                )}
+                <div className="mt-3 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => onDisconnectPeer(peer.id)}
+                    className="min-h-[36px] rounded-lg border border-line bg-surface px-3 text-xs font-semibold text-ink-secondary transition-colors hover:border-bad/30 hover:bg-bad-soft hover:text-bad whitespace-nowrap cursor-pointer"
+                  >
+                    Disconnect
+                  </button>
+                </div>
               </li>
             );
           })}

@@ -106,7 +106,11 @@ private data class QrModalData(
     val subtitle: String,
     val payload: String,
     val sasLabel: String = "",
-    val copyLabel: String = "Copy Invite Link"
+    val copyLabel: String = "Copy Invite Link",
+    val wifiQr: String = "",
+    val wifiSsid: String = "",
+    val wifiPassword: String = "",
+    val wifiNote: String = ""
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -123,6 +127,10 @@ fun NatBeamScreen(
     onAcceptPeer: (String) -> Unit,
     onDeclinePeer: (String) -> Unit,
     onKickPeer: (String) -> Unit,
+    onDisconnectPeer: (String) -> Unit,
+    onEndSession: () -> Unit,
+    onStartNewSession: () -> Unit,
+    onClearFinishedTransfers: () -> Unit,
     onRequestRejoin: () -> Unit,
     onSendNote: (String) -> Boolean,
     onTogglePauseResume: (String) -> Unit,
@@ -326,81 +334,122 @@ fun NatBeamScreen(
                 }
             }
 
-            PairingCard(
-                roomCode = state.roomCode,
-                sasWords = state.sasWords,
-                isHost = state.isHost,
-                inviteUrl = inviteUrl,
-                onCopyLink = { clipboard.setText(AnnotatedString(inviteUrl)) },
-                onShowQr = {
-                    qrModal = QrModalData(
-                        title = "Scan to join",
-                        subtitle = "Room ${state.roomCode} · Opens HTTPS invite link",
-                        payload = inviteUrl,
-                        sasLabel = "Verify: ${state.sasWords}",
-                        copyLabel = "Copy Invite Link"
-                    )
-                },
-                onScanQr = { showScanner = true },
-                onJoinRoom = onJoinRoom
-            )
+            if (state.sessionClosed) {
+                NatBeamCard {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text("Session ended", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NatBeamColors.InkDark)
+                        Text(
+                            "All peer connections, trackers, and temporary files have been closed and wiped from memory.",
+                            fontSize = 12.sp,
+                            color = NatBeamColors.InkSecondary,
+                            textAlign = TextAlign.Center,
+                            lineHeight = 18.sp
+                        )
+                        Button(
+                            onClick = onStartNewSession,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = NatBeamColors.BrandBlue),
+                            modifier = Modifier.height(44.dp)
+                        ) {
+                            Text("Start New Session", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            } else {
+                PairingCard(
+                    roomCode = state.roomCode,
+                    sasWords = state.sasWords,
+                    isHost = state.isHost,
+                    inviteUrl = inviteUrl,
+                    onCopyLink = { clipboard.setText(AnnotatedString(inviteUrl)) },
+                    onShowQr = {
+                        qrModal = QrModalData(
+                            title = "Scan to join",
+                            subtitle = "Room ${state.roomCode} · Opens HTTPS invite link",
+                            payload = inviteUrl,
+                            sasLabel = if (state.sasWords != "—") "Verify: ${state.sasWords}" else "Verify words appear once a peer connects",
+                            copyLabel = "Copy Invite Link"
+                        )
+                    },
+                    onScanQr = { showScanner = true },
+                    onJoinRoom = onJoinRoom,
+                    onEndSession = onEndSession
+                )
 
-            SendFilesCard(
-                canSend = canSend,
-                isHost = state.isHost,
-                hasPendingGuest = hasPendingGuest,
-                queuedCount = state.queuedShares.size,
-                onPickFiles = onPickFiles,
-                onSendQueued = onSendQueuedShares,
-                onClearQueued = onClearQueuedShares
-            )
+                SendFilesCard(
+                    canSend = canSend,
+                    isHost = state.isHost,
+                    hasPendingGuest = hasPendingGuest,
+                    queuedCount = state.queuedShares.size,
+                    onPickFiles = onPickFiles,
+                    onSendQueued = onSendQueuedShares,
+                    onClearQueued = onClearQueuedShares
+                )
 
-            TransfersCard(
-                transfers = state.transfers,
-                onOpenSavedUri = onOpenSavedUri,
-                onTogglePauseResume = onTogglePauseResume,
-                onCancelTransfer = onCancelTransfer
-            )
+                TransfersCard(
+                    transfers = state.transfers,
+                    onOpenSavedUri = onOpenSavedUri,
+                    onTogglePauseResume = onTogglePauseResume,
+                    onCancelTransfer = onCancelTransfer,
+                    onClearFinished = onClearFinishedTransfers
+                )
 
-            SharedClipboardCard(
-                canSend = canSend,
-                isHost = state.isHost,
-                hasPendingGuest = hasPendingGuest,
-                notes = state.notes,
-                onSendNote = onSendNote,
-                onCopyNote = { clipboard.setText(AnnotatedString(it)) }
-            )
+                SharedClipboardCard(
+                    canSend = canSend,
+                    isHost = state.isHost,
+                    hasPendingGuest = hasPendingGuest,
+                    notes = state.notes,
+                    onSendNote = onSendNote,
+                    onCopyNote = { clipboard.setText(AnnotatedString(it)) }
+                )
 
-            PeersCard(
-                peers = state.peers,
-                isHost = state.isHost,
-                blockedReason = state.blockedReason,
-                onAcceptPeer = onAcceptPeer,
-                onDeclinePeer = onDeclinePeer,
-                onKickPeer = onKickPeer
-            )
+                PeersCard(
+                    peers = state.peers,
+                    isHost = state.isHost,
+                    blockedReason = state.blockedReason,
+                    onAcceptPeer = onAcceptPeer,
+                    onDeclinePeer = onDeclinePeer,
+                    onKickPeer = onKickPeer,
+                    onDisconnectPeer = onDisconnectPeer
+                )
 
-            OfflineHotspotCard(
-                hotspot = state.hotspot,
-                lanRaceActive = state.lanRaceActive,
-                wifiQr = hotspotWifiQr,
-                browserUrl = hotspotBrowserUrl,
-                appQr = hotspotAppQr,
-                onStartHotspot = onStartHotspot,
-                onStopHotspot = onStopHotspot,
-                onRefreshHotspotIp = onRefreshHotspotIp,
-                onOpenHotspotSettings = onOpenHotspotSettings,
-                onShowQr = { title, subtitle, payload, copyLabel ->
-                    qrModal = QrModalData(
-                        title = title,
-                        subtitle = subtitle,
-                        payload = payload,
-                        sasLabel = if (copyLabel == "Copy URL") "Verify: ${state.sasWords}" else "",
-                        copyLabel = copyLabel
-                    )
-                },
-                onCopy = { text -> clipboard.setText(AnnotatedString(text)) }
-            )
+                OfflineHotspotCard(
+                    hotspot = state.hotspot,
+                    lanRaceActive = state.lanRaceActive,
+                    wifiQr = hotspotWifiQr,
+                    browserUrl = hotspotBrowserUrl,
+                    appQr = hotspotAppQr,
+                    onStartHotspot = onStartHotspot,
+                    onStopHotspot = onStopHotspot,
+                    onRefreshHotspotIp = onRefreshHotspotIp,
+                    onOpenHotspotSettings = onOpenHotspotSettings,
+                    onShowBrowserQr = {
+                        qrModal = QrModalData(
+                            title = "Open in Browser (Offline)",
+                            subtitle = "Opens http://${state.hotspot.hostIp}:${state.hotspot.httpPort} directly. IP+port alone also works via ECDH pairing.",
+                            payload = hotspotBrowserUrl,
+                            sasLabel = if (state.sasWords != "—") "Verify: ${state.sasWords}" else "Verify words appear after connecting",
+                            copyLabel = "Copy URL",
+                            wifiQr = hotspotWifiQr,
+                            wifiSsid = state.hotspot.ssid,
+                            wifiPassword = state.hotspot.password,
+                            wifiNote = "Stock phone cameras cannot join Wi-Fi and open a URL from one QR. Join the Wi-Fi below first, then scan the URL QR above."
+                        )
+                    },
+                    onShowAppQr = {
+                        qrModal = QrModalData(
+                            title = "1-Scan App Connect",
+                            subtitle = "Joins hotspot & connects directly in NATBeam Android",
+                            payload = hotspotAppQr,
+                            copyLabel = "Copy App QR"
+                        )
+                    },
+                    onCopy = { text -> clipboard.setText(AnnotatedString(text)) }
+                )
 
             TrackersCard(
                 trackers = state.trackers,
@@ -411,26 +460,27 @@ fun NatBeamScreen(
                 onRemoveTracker = onRemoveTracker
             )
 
-            DirectHandshakeCard(
-                signalOut = state.directSignalOut,
-                signalStatus = state.directSignalStatus,
-                onCreateOffer = onCreateDirectOffer,
-                onApplySignal = onApplyDirectSignal,
-                onCopyCode = { clipboard.setText(AnnotatedString(it)) },
-                onShowSignalQr = { token ->
-                    val isAnswer = token.startsWith("NB2:")
-                    qrModal = QrModalData(
-                        title = if (isAnswer) "Answer QR Code" else "Offer QR Code",
-                        subtitle = if (isAnswer) {
-                            "Scan on Device 1 to finish pairing"
-                        } else {
-                            "Scan on Device 2 to create an answer"
-                        },
-                        payload = token,
-                        copyLabel = "Copy Code"
-                    )
-                }
-            )
+                DirectHandshakeCard(
+                    signalOut = state.directSignalOut,
+                    signalStatus = state.directSignalStatus,
+                    onCreateOffer = onCreateDirectOffer,
+                    onApplySignal = onApplyDirectSignal,
+                    onCopyCode = { clipboard.setText(AnnotatedString(it)) },
+                    onShowSignalQr = { token ->
+                        val isAnswer = token.startsWith("NB2:")
+                        qrModal = QrModalData(
+                            title = if (isAnswer) "Answer QR Code" else "Offer QR Code",
+                            subtitle = if (isAnswer) {
+                                "Scan on Device 1 to finish pairing"
+                            } else {
+                                "Scan on Device 2 to create an answer"
+                            },
+                            payload = token,
+                            copyLabel = "Copy Code"
+                        )
+                    }
+                )
+            }
         }
     }
 
@@ -493,7 +543,8 @@ private fun PairingCard(
     onCopyLink: () -> Unit,
     onShowQr: () -> Unit,
     onScanQr: () -> Unit,
-    onJoinRoom: (String) -> String?
+    onJoinRoom: (String) -> String?,
+    onEndSession: () -> Unit
 ) {
     var roomCopied by remember { mutableStateOf(false) }
     var linkCopied by remember { mutableStateOf(false) }
@@ -516,24 +567,40 @@ private fun PairingCard(
 
     NatBeamCard {
         Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("AES-256-GCM", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkSecondary)
-            Text("·", fontSize = 12.sp, color = NatBeamColors.InkSubtle)
-            Text(
-                "Verify: $sasWords",
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                color = NatBeamColors.InkSecondary
-            )
-            Text("·", fontSize = 12.sp, color = NatBeamColors.InkSubtle)
-            Text(
-                if (isHost) "Host" else "Guest",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = NatBeamColors.InkSecondary
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("AES-256-GCM", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkSecondary)
+                Text("·", fontSize = 12.sp, color = NatBeamColors.InkSubtle)
+                Text(
+                    if (sasWords != "—") "Verify: $sasWords" else "Verify: waiting",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = NatBeamColors.InkSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text("·", fontSize = 12.sp, color = NatBeamColors.InkSubtle)
+                Text(
+                    if (isHost) "Host" else "Guest",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = NatBeamColors.InkSecondary
+                )
+            }
+            TextButton(
+                onClick = onEndSession,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.height(28.dp)
+            ) {
+                Text("End Session", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.BadRed)
+            }
         }
 
         Spacer(Modifier.height(12.dp))
@@ -861,23 +928,49 @@ private fun TransfersCard(
     transfers: List<TransferState>,
     onOpenSavedUri: (String) -> Unit,
     onTogglePauseResume: (String) -> Unit,
-    onCancelTransfer: (String) -> Unit
+    onCancelTransfer: (String) -> Unit,
+    onClearFinished: () -> Unit
 ) {
+    val hasFinished = transfers.any {
+        it.status == TransferStatus.SAVED ||
+            it.status == TransferStatus.VERIFIED ||
+            it.status == TransferStatus.VERIFIED_GCM ||
+            it.status == TransferStatus.FAILED ||
+            it.status == TransferStatus.HASH_MISMATCH ||
+            it.status == TransferStatus.CANCELLED
+    }
     NatBeamCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Transfers", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark)
-            Text(
-                "${transfers.size}",
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                color = NatBeamColors.InkSubtle
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Transfers", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark)
+                Text(
+                    "${transfers.size}",
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = NatBeamColors.InkSubtle
+                )
+            }
+            if (hasFinished) {
+                TextButton(
+                    onClick = onClearFinished,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.height(28.dp)
+                ) {
+                    Text("Clear Finished", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkSecondary)
+                }
+            }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Received files export to Downloads/NATBeam/. Temp cache files are deleted automatically right after saving.",
+            fontSize = 11.sp,
+            color = NatBeamColors.InkSubtle
+        )
+        Spacer(Modifier.height(10.dp))
 
         if (transfers.isEmpty()) {
             Box(
@@ -1168,7 +1261,8 @@ private fun PeersCard(
     blockedReason: String,
     onAcceptPeer: (String) -> Unit,
     onDeclinePeer: (String) -> Unit,
-    onKickPeer: (String) -> Unit
+    onKickPeer: (String) -> Unit,
+    onDisconnectPeer: (String) -> Unit
 ) {
     val approvedCount = peers.count { it.verified && it.admission == PeerAdmission.APPROVED }
     NatBeamCard {
@@ -1192,7 +1286,7 @@ private fun PeersCard(
                 text = if (blockedReason.isNotEmpty()) {
                     "Disconnected from this room."
                 } else {
-                    "No verified peer connected yet. Identity, path, and latency appear only after key verification and host approval."
+                    "No verified peer connected yet. Verified devices appear after cryptographic handshake."
                 },
                 fontSize = 12.sp,
                 color = NatBeamColors.InkSubtle,
@@ -1202,21 +1296,6 @@ private fun PeersCard(
             peers.forEachIndexed { idx, peer ->
                 if (idx > 0) HorizontalDivider(color = NatBeamColors.LineBorder, modifier = Modifier.padding(vertical = 10.dp))
                 when {
-                    !peer.verified -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Completing handshake…", fontSize = 13.sp, color = NatBeamColors.InkSecondary)
-                            Text("Verifying key", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = NatBeamColors.WarnAmber)
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Peer details stay hidden until the room encryption key is verified.",
-                            fontSize = 12.sp,
-                            color = NatBeamColors.InkSubtle
-                        )
-                    }
                     peer.admission == PeerAdmission.PENDING && isHost -> {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
@@ -1239,8 +1318,9 @@ private fun PeersCard(
                                 }
                                 Spacer(Modifier.height(4.dp))
                                 Text(
-                                    "Key verified · approve to enable files and shared clipboard.",
+                                    "Verify: ${peer.sasWords.ifBlank { "—" }} · approve to enable files and clipboard.",
                                     fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
                                     color = NatBeamColors.InkSecondary
                                 )
                                 Spacer(Modifier.height(12.dp))
@@ -1272,19 +1352,33 @@ private fun PeersCard(
                         }
                     }
                     peer.admission == PeerAdmission.PENDING -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text("Host found", fontSize = 13.sp, color = NatBeamColors.InkSecondary)
-                            Text("Awaiting approval", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = NatBeamColors.WarnAmber)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text("Host found", fontSize = 13.sp, color = NatBeamColors.InkSecondary)
+                                Text("Awaiting approval", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = NatBeamColors.WarnAmber)
+                            }
+                            Text(
+                                "Verify: ${peer.sasWords.ifBlank { "—" }} · Waiting for the host to accept.",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = NatBeamColors.InkSubtle
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                                OutlinedButton(
+                                    onClick = { onDisconnectPeer(peer.id) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, NatBeamColors.LineBorder),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = NatBeamColors.InkSecondary),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(34.dp)
+                                ) {
+                                    Text("Cancel", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
                         }
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "Waiting for the host to accept your request to join.",
-                            fontSize = 12.sp,
-                            color = NatBeamColors.InkSubtle
-                        )
                     }
                     else -> {
                         val devLabel = when (peer.deviceType) {
@@ -1312,26 +1406,25 @@ private fun PeersCard(
                                 Text("Approved", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.OkGreen)
                             }
                             Spacer(Modifier.height(8.dp))
+                            PeerMetaRow("Verify", peer.sasWords.ifBlank { "—" })
                             PeerMetaRow("Device", "$devLabel · ${peer.os} · ${peer.browser}".trim(' ', '·'))
                             PeerMetaRow("Path", NatBeamProtocol.pathLabel(peer.candidateType, peer.transport))
                             if (endpoint != null) PeerMetaRow("Endpoint", endpoint)
                             if (peer.rttMs != null) PeerMetaRow("Latency", "${peer.rttMs} ms")
-                            if (isHost) {
-                                Spacer(Modifier.height(10.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
+                            Spacer(Modifier.height(10.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                OutlinedButton(
+                                    onClick = { if (isHost) onKickPeer(peer.id) else onDisconnectPeer(peer.id) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, NatBeamColors.LineBorder),
+                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = NatBeamColors.InkSecondary),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                    modifier = Modifier.height(36.dp)
                                 ) {
-                                    OutlinedButton(
-                                        onClick = { onKickPeer(peer.id) },
-                                        shape = RoundedCornerShape(8.dp),
-                                        border = BorderStroke(1.dp, NatBeamColors.LineBorder),
-                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = NatBeamColors.InkSecondary),
-                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
-                                        modifier = Modifier.height(36.dp)
-                                    ) {
-                                        Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                    }
+                                    Text("Disconnect", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
                         }
@@ -1373,7 +1466,8 @@ private fun OfflineHotspotCard(
     onStopHotspot: () -> Unit,
     onRefreshHotspotIp: () -> Unit,
     onOpenHotspotSettings: () -> Unit,
-    onShowQr: (title: String, subtitle: String, payload: String, copyLabel: String) -> Unit,
+    onShowBrowserQr: () -> Unit,
+    onShowAppQr: () -> Unit,
     onCopy: (String) -> Unit
 ) {
     NatBeamCard {
@@ -1508,45 +1602,40 @@ private fun OfflineHotspotCard(
 
             Spacer(Modifier.height(10.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (wifiQr.isNotBlank()) {
-                    OutlinedButton(
-                        onClick = { onShowQr("1. Join Hotspot Wi-Fi", "Scan with any phone camera to join ${hotspot.ssid}", wifiQr, "Copy Wi-Fi QR") },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, NatBeamColors.LineBorder),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f).height(40.dp)
-                    ) {
-                        Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(15.dp), tint = NatBeamColors.InkSecondary)
-                        Spacer(Modifier.width(4.dp))
-                        Text("1. Wi-Fi", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark, maxLines = 1)
-                    }
-                }
                 if (browserUrl.isNotBlank()) {
                     OutlinedButton(
-                        onClick = { onShowQr("2. Open Browser Page", "Opens http://${hotspot.hostIp}:${hotspot.httpPort} offline", browserUrl, "Copy URL") },
+                        onClick = onShowBrowserQr,
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, NatBeamColors.LineBorder),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f).height(40.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(42.dp)
                     ) {
-                        Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(15.dp), tint = NatBeamColors.InkSecondary)
-                        Spacer(Modifier.width(4.dp))
-                        Text("2. Browser", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark, maxLines = 1)
+                        Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp), tint = NatBeamColors.InkSecondary)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Browser QR", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark, maxLines = 1)
                     }
                 }
                 if (appQr.isNotBlank()) {
                     Button(
-                        onClick = { onShowQr("1-Scan App Connect", "Joins hotspot & connects directly in NATBeam Android", appQr, "Copy App QR") },
+                        onClick = onShowAppQr,
                         shape = RoundedCornerShape(10.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = NatBeamColors.BrandBlue),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        modifier = Modifier.weight(1f).height(40.dp)
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        modifier = Modifier.weight(1f).height(42.dp)
                     ) {
-                        Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("App QR", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Icon(Icons.Outlined.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("App QR", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
                 }
+            }
+            if (wifiQr.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "App QR joins Wi-Fi + connects in one scan. Browser QR includes the Wi-Fi join QR inside it.",
+                    fontSize = 11.sp,
+                    color = NatBeamColors.InkSubtle
+                )
             }
         }
     }
@@ -1886,6 +1975,9 @@ private fun QrCodeDialog(
     onDismiss: () -> Unit
 ) {
     val bitmap = remember(data.payload) { QrCodeGenerator.generate(data.payload, 560) }
+    val wifiBitmap = remember(data.wifiQr) {
+        if (data.wifiQr.isNotBlank()) QrCodeGenerator.generate(data.wifiQr, 360) else null
+    }
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -1902,33 +1994,63 @@ private fun QrCodeDialog(
             border = BorderStroke(1.dp, NatBeamColors.LineBorder)
         ) {
             Column(
-                modifier = Modifier.padding(22.dp),
+                modifier = Modifier.padding(20.dp).verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(data.title, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = NatBeamColors.InkDark)
                 Spacer(Modifier.height(4.dp))
                 Text(data.subtitle, fontSize = 12.sp, color = NatBeamColors.InkSecondary, textAlign = TextAlign.Center)
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
                 if (bitmap != null) {
                     Image(
                         bitmap = bitmap.asImageBitmap(),
                         contentDescription = "Pairing QR code",
                         modifier = Modifier
-                            .size(220.dp)
+                            .size(210.dp)
                             .border(1.dp, NatBeamColors.LineBorder, RoundedCornerShape(12.dp))
                             .padding(6.dp)
                     )
                 }
                 if (data.sasLabel.isNotBlank()) {
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         data.sasLabel,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
-                        color = NatBeamColors.InkSecondary
+                        color = NatBeamColors.InkSecondary,
+                        textAlign = TextAlign.Center
                     )
                 }
-                Spacer(Modifier.height(18.dp))
+                if (wifiBitmap != null) {
+                    Spacer(Modifier.height(14.dp))
+                    HorizontalDivider(color = NatBeamColors.LineBorder)
+                    Spacer(Modifier.height(10.dp))
+                    Text("Not on this Wi-Fi yet? Join Hotspot First", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark)
+                    Spacer(Modifier.height(6.dp))
+                    Image(
+                        bitmap = wifiBitmap.asImageBitmap(),
+                        contentDescription = "Hotspot Wi-Fi QR code",
+                        modifier = Modifier
+                            .size(136.dp)
+                            .border(1.dp, NatBeamColors.LineBorder, RoundedCornerShape(10.dp))
+                            .padding(4.dp)
+                    )
+                    if (data.wifiSsid.isNotBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "${data.wifiSsid} · ${data.wifiPassword}",
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = NatBeamColors.InkSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                    if (data.wifiNote.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(data.wifiNote, fontSize = 10.sp, color = NatBeamColors.InkSubtle, textAlign = TextAlign.Center, lineHeight = 14.sp)
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1975,6 +2097,8 @@ private fun SettingsBottomSheet(
     var turnUser by remember { mutableStateOf(settings.turn.username) }
     var turnPass by remember { mutableStateOf(settings.turn.credential) }
     var autoAccept by remember { mutableStateOf(settings.autoAccept) }
+    var hotspotSsid by remember { mutableStateOf(settings.preferredHotspotSsid) }
+    var hotspotPassword by remember { mutableStateOf(settings.preferredHotspotPassword) }
     var error by remember { mutableStateOf("") }
     var cacheCleared by remember { mutableStateOf(false) }
 
@@ -2133,6 +2257,38 @@ private fun SettingsBottomSheet(
                 }
             }
 
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = NatBeamColors.CanvasBg,
+                border = BorderStroke(1.dp, NatBeamColors.LineBorder)
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Offline Hotspot (Manual Fallback)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = NatBeamColors.InkDark)
+                    Text(
+                        "Android requires random credentials for in-app LocalOnlyHotspot. Enter your system Mobile Hotspot name and password here for manual fallback QRs.",
+                        fontSize = 11.sp,
+                        color = NatBeamColors.InkSubtle,
+                        lineHeight = 15.sp
+                    )
+                    OutlinedTextField(
+                        value = hotspotSsid,
+                        onValueChange = { hotspotSsid = it.take(32) },
+                        singleLine = true,
+                        label = { Text("Hotspot Name (SSID)", fontSize = 11.sp) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = hotspotPassword,
+                        onValueChange = { hotspotPassword = it.take(63) },
+                        singleLine = true,
+                        label = { Text("Hotspot Password", fontSize = 11.sp) },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+
             if (error.isNotEmpty()) {
                 Text(error, fontSize = 12.sp, color = NatBeamColors.BadRed, fontWeight = FontWeight.Medium)
             }
@@ -2183,7 +2339,9 @@ private fun SettingsBottomSheet(
                                 deviceName = deviceName.trim().ifEmpty { settings.deviceName }.take(40),
                                 customTrackers = custom,
                                 turn = TurnSettings(turnEnabled, turnUrl.trim(), turnUser.trim(), turnPass),
-                                autoAccept = autoAccept
+                                autoAccept = autoAccept,
+                                preferredHotspotSsid = hotspotSsid.trim().ifEmpty { "NATBeam-Hotspot" }.take(32),
+                                preferredHotspotPassword = hotspotPassword.take(63)
                             )
                             val reconnect = next.customTrackers != settings.customTrackers ||
                                 next.turn.enabled != settings.turn.enabled ||

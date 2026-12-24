@@ -263,32 +263,55 @@ test('bundled offline_index.html is 100% self-contained and its pure-JS @noble c
   sandbox.globalThis = sandbox;
   vm.runInNewContext(scriptMatch[1], sandbox);
   const noble = sandbox.NatBeamNoble as {
-    encryptGcm: (k: Uint8Array, iv: Uint8Array, p: Uint8Array) => Uint8Array;
-    decryptGcm: (k: Uint8Array, iv: Uint8Array, c: Uint8Array) => Uint8Array;
-    sha256Hex: (b: Uint8Array) => string;
-    createSha256: () => { update: (c: Uint8Array) => void; digestHex: () => string };
+    gcm: (k: Uint8Array, iv: Uint8Array, aad?: Uint8Array) => {
+      encrypt: (p: Uint8Array) => Uint8Array;
+      decrypt: (c: Uint8Array) => Uint8Array;
+    };
+    sha256: (b: Uint8Array) => Uint8Array;
+    p256: {
+      verify: (sig: Uint8Array, msg: Uint8Array, pub: Uint8Array, opts?: { prehash?: boolean; lowS?: boolean }) => boolean;
+    };
   };
   assert.ok(noble, 'NatBeamNoble global should exist');
+  assert.equal(typeof noble.gcm, 'function', 'NatBeamNoble.gcm should be a function');
+  assert.equal(typeof noble.sha256, 'function', 'NatBeamNoble.sha256 should be a function');
+  assert.equal(typeof noble.p256?.verify, 'function', 'NatBeamNoble.p256.verify should be a function');
 
   const key = fromBase64Url('DRQbIikwNz5FTFNaYWhvdn2Ei5KZoKeutbzDytHY3-Y');
   const offerEnv = JSON.parse(
-    '{"_wt":{"iv":"HyIlKCsuMTQ3Oj1A","ct":"ZC1bgx__bQq_Jrk2os9ZnT7KRdGXfo0Iu2mLMG2aY0RxvqzwrHTYcaJov3QatDc57fmoqvunA2GHPJWL4IGgw1oKTo7krfoxTDw8xrMIdDagZHRdxw4CH8dYpqbRZ6x0lgq3BGteslFFdDmXdZOmsr8edVZcRbHHUX3QckGLClnwnJN05FoBFtSwuvW-LZKVzxXOWpoX4G9dy8xUBfTx10WepoQ267JhQHIQ2f3HqHstK_u5JMbH"}}',
+    '{"_wt":{"iv":"HyIlKCsuMTQ3Oj1A","ct":"ZC1bgx__bQq_Jrk2os9ZnT7KRdGXfo0Iu2mLMG2aY0RxvqzwrHTYcaJov3QatDc57fmos_28EnzGJsuOq8OgnBEDQta7vvUwSTw82qFJPzasKytdlEECCNIbpbXVdOc32lawBi0O8F4MImneNorr6vwBXl8bHuyWSWXBckGcDVj_m4N161FIX8C_u-GsYtiTxBD5VpI8ozgO3MROdrChy02V4rEHh67UbzUgxrgLuhxyVdJAAsOoO9LnS6pjLtwwkYX4mlIvKA"}}',
   ) as { _wt: { iv: string; ct: string } };
-  const offerPlain = noble.decryptGcm(key, fromBase64Url(offerEnv._wt.iv), fromBase64Url(offerEnv._wt.ct));
+  const offerPlain = noble.gcm(key, fromBase64Url(offerEnv._wt.iv)).decrypt(fromBase64Url(offerEnv._wt.ct));
   const offer = JSON.parse(new TextDecoder().decode(offerPlain)) as { kind: string; totalChunks: number; chunkSize: number };
   assert.equal(offer.kind, 'file:offer');
   assert.equal(offer.totalChunks, 3);
   assert.equal(offer.chunkSize, 65280);
 
+  const enc = new TextEncoder();
   const chunk = unpackBinaryChunk(
-    fromBase64Url('DnhmZXItaW50ZXJvcC0xAAAAAlpbXF1eX2BhYmNkZV1ieCGZ-oyRFgLLX-jTQeRNpgN8H6C3LicGky8NCod0n6oKfEgPjin_GbSLizGarUQmObeOzia6GqeEGbiplg'),
+    fromBase64Url('DnhmZXItaW50ZXJvcC0xAAAAAlpbXF1eX2BhYmNkZV1ieCGZ-oyRFgLLX-jTQeRNpgN8H6C3LicGky8NCod0n6oKfEgPjin_GbSLizGaIyXw-QHH62FRoEh2vPcYPQ'),
   );
-  const chunkPlain = noble.decryptGcm(key, chunk.iv, chunk.ct);
+  const aad = enc.encode(`natbeam-chunk-v2|${chunk.id}|${chunk.idx}`);
+  const chunkPlain = noble.gcm(key, chunk.iv, aad).decrypt(chunk.ct);
   assert.equal(new TextDecoder().decode(chunkPlain), 'NATBeam cross-platform binary chunk 0123456789!');
+  assert.throws(() => noble.gcm(key, chunk.iv, enc.encode(`natbeam-chunk-v2|${chunk.id}|99`)).decrypt(chunk.ct));
 
-  const h = noble.createSha256();
-  h.update(new Uint8Array());
-  assert.equal(h.digestHex(), 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  // Verify ECDSA P-256 signature from WebCrypto approved envelope
+  const approvedEnv = JSON.parse(
+    '{"_wt":{"iv":"Cw4RFBcaHSAjJiks","ct":"vbFS8P_Ot2_58P9khbhDAhkaEaT_I9r7OsdaU6Erir0D1B6VuZcID9Yfe1wUGS9vKLZY8Wm5ualGeRhNVZvbFvv6uRmrk_kM_m53ANZEpL_btfZ5GKOmxr5a14BFfGo7d7EK_t4ehIvJdS14GvkGx4gBZ7ona22pGkl3MEan8paDLPNsvw6PIL-XVWC0cIgFU1V7GRC159NBXT-DV9OOggD5SD8U4o-1kdulvKDF5mQ5ie_1PvDmhwUt9a0iUQhm-6nA7hJjzH3NUQrnxTrD_ojFhuRhEdu5n8eHJoz8FA2D-6m6jn-LK60WL5BI0f8WXWtT5NP7rr4G3iHLEy3nUXdWENuZjs13geWp-e1Ln22aOhtgicyr4K9Q1eBAsL6Dph1Kb2T8lXT51rKvW9DFDuEOFxeTV1CRrJ8d4hc4xysC1CPM5SuIKVtShdD74-X6MDADi8ejbWpq1N6Ko4G-fELi8Gw3DwWeePV9wy7s4GcsYfvM2nuUsMYp4txN0KTP2VCUzG3JGm8CF8NDvNmjChs"}}',
+  ) as { _wt: { iv: string; ct: string } };
+  const approvedPlain = noble.gcm(key, fromBase64Url(approvedEnv._wt.iv)).decrypt(fromBase64Url(approvedEnv._wt.ct));
+  const approved = JSON.parse(new TextDecoder().decode(approvedPlain)) as {
+    room: string; hostPub: string; targetInstanceId: string; seq: number; issuedAt: number; sig: string;
+  };
+  const msgBytes = enc.encode(`natbeam-host-v2|host:approved|${approved.room}|${approved.hostPub}|${approved.targetInstanceId}|${approved.seq}|${approved.issuedAt}`);
+  assert.equal(
+    noble.p256.verify(fromBase64Url(approved.sig), msgBytes, fromBase64Url(approved.hostPub), { prehash: true, lowS: false }),
+    true,
+  );
+
+  const hHex = Array.from(noble.sha256(new Uint8Array()), (b) => b.toString(16).padStart(2, '0')).join('');
+  assert.equal(hHex, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
 });
 
 test('materialized android/ directory and root .github/workflows/android-build.yml stay in sync with ZIP sources', () => {

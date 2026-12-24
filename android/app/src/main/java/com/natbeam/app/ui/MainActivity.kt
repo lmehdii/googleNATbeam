@@ -53,6 +53,10 @@ class MainActivity : ComponentActivity() {
                     onAcceptPeer = { id -> viewModel.acceptPeer(id) },
                     onDeclinePeer = { id -> viewModel.declinePeer(id) },
                     onKickPeer = { id -> viewModel.kickPeer(id) },
+                    onDisconnectPeer = { id -> viewModel.disconnectPeer(id) },
+                    onEndSession = { viewModel.endSession() },
+                    onStartNewSession = { viewModel.startNewSession() },
+                    onClearFinishedTransfers = { viewModel.clearFinishedTransfers() },
                     onRequestRejoin = { viewModel.requestRejoin() },
                     onSendNote = { text -> viewModel.sendNote(text) },
                     onTogglePauseResume = { id -> viewModel.togglePauseResume(id) },
@@ -91,7 +95,13 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                intent.data?.let { viewModel.handleDeepLink(it) }
+                intent.data?.let { uri ->
+                    if (uri.scheme.equals("natbeam-hs", ignoreCase = true)) {
+                        viewModel.handleQrPayload(uri.toString())
+                    } else {
+                        viewModel.handleDeepLink(uri)
+                    }
+                }
             }
             Intent.ACTION_SEND -> {
                 val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

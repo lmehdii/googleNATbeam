@@ -4,6 +4,7 @@ import { NatBeamEngine, type EngineSnapshot } from './core/engine';
 import {
   buildInviteUrl,
   generateRoomCode,
+  isPrivateLanHttpUrl,
   normalizeRoomCode,
   parseInviteInput,
 } from './core/protocol';
@@ -62,13 +63,14 @@ export default function App() {
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const bootRoom = searchParams.get('room');
     const bootKey = hashParams.get('k') || undefined;
+    const bootHostPub = hashParams.get('h') || null;
     const savedHostRoom = loadPersistedHostRoom();
     const normalizedBoot = bootRoom ? normalizeRoomCode(bootRoom) : '';
     const bootAsHost = Boolean(
       !normalizedBoot || (savedHostRoom && savedHostRoom === normalizedBoot),
     );
 
-    void engine.startSwarm(normalizedBoot || generateRoomCode(), bootKey, bootAsHost);
+    void engine.startSwarm(normalizedBoot || generateRoomCode(), bootKey, bootAsHost, bootHostPub);
 
     const onOnline = () => setIsOffline(false);
     const onOffline = () => setIsOffline(true);
@@ -96,8 +98,8 @@ export default function App() {
 
   const inviteUrl = useMemo(() => {
     if (!snap?.room || !snap?.keyRaw) return '';
-    return buildInviteUrl(settings.webBaseUrl, snap.room, snap.keyRaw);
-  }, [settings.webBaseUrl, snap?.room, snap?.keyRaw]);
+    return buildInviteUrl(settings.webBaseUrl, snap.room, snap.keyRaw, snap.hostPub || null);
+  }, [settings.webBaseUrl, snap?.room, snap?.keyRaw, snap?.hostPub]);
 
   const approvedCount = snap
     ? snap.peers.filter((p) => p.verified && p.admission === 'approved').length
@@ -143,10 +145,10 @@ export default function App() {
     });
   }, []);
 
-  const handleJoinRoom = useCallback((roomCode: string, key: string | null) => {
+  const handleJoinRoom = useCallback((roomCode: string, key: string | null, hostPub: string | null) => {
     const engine = engineRef.current;
     if (!engine) return;
-    void engine.startSwarm(roomCode, key ?? snap?.keyRaw, false);
+    void engine.startSwarm(roomCode, key ?? snap?.keyRaw, false, hostPub);
   }, [snap?.keyRaw]);
 
   const handleQrScanned = useCallback(
@@ -157,9 +159,18 @@ export default function App() {
         void engineRef.current?.applyDirectSignal(trimmed);
         return;
       }
+      const lanUrl = isPrivateLanHttpUrl(trimmed);
+      if (lanUrl) {
+        window.location.href = lanUrl;
+        return;
+      }
       const parsed = parseInviteInput(trimmed);
       if (parsed) {
-        void engineRef.current?.startSwarm(parsed.room, parsed.key ?? snap?.keyRaw, false);
+        void engineRef.current?.startSwarm(parsed.room, parsed.key ?? snap?.keyRaw, false, parsed.hostPub);
+        return;
+      }
+      if (/^https?:\/\//i.test(trimmed)) {
+        window.location.href = trimmed;
       }
     },
     [snap?.keyRaw],
@@ -312,7 +323,26 @@ export default function App() {
           </div>
         )}
 
-        {snap && (
+        {snap && snap.sessionClosed && (
+          <section
+            aria-label="Session ended"
+            className="rounded-2xl border border-line bg-surface p-8 text-center"
+          >
+            <h1 className="text-lg font-bold text-ink">Session closed</h1>
+            <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-ink-secondary">
+              All peer connections were closed and keys, shared notes, and in-memory files were wiped from this tab.
+            </p>
+            <button
+              type="button"
+              onClick={() => engineRef.current?.startNewSession()}
+              className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-xl bg-brand px-5 text-sm font-semibold text-white transition-colors hover:bg-brand-hover cursor-pointer"
+            >
+              Start New Session
+            </button>
+          </section>
+        )}
+
+        {snap && !snap.sessionClosed && (
           <>
             <PairingCard
               room={snap.room}
@@ -322,6 +352,7 @@ export default function App() {
               onShowQr={handleShowPairQr}
               onScanQr={() => setScannerOpen(true)}
               onJoinRoom={handleJoinRoom}
+              onEndSession={() => engineRef.current?.endSession()}
             />
 
             <div
@@ -336,7 +367,9 @@ export default function App() {
                   transfers={snap.transfers}
                   onSendFiles={(files) => void engineRef.current?.sendFiles(files)}
                   onCancelTransfer={(id) => void engineRef.current?.cancelTransfer(id, false)}
+                  onSaveAndClearTransfer={(id) => engineRef.current?.saveAndClearFile(id)}
                   onDiscardTransfer={(id) => engineRef.current?.discardReceivedFile(id)}
+                  onClearFinished={() => engineRef.current?.clearFinishedTransfers()}
                 />
 
                 <SharedClipboard
@@ -357,7 +390,7 @@ export default function App() {
                   blockedReason={snap.blockedReason}
                   onAcceptPeer={(id) => engineRef.current?.acceptPeer(id)}
                   onDeclinePeer={(id) => engineRef.current?.declinePeer(id)}
-                  onKickPeer={(id) => engineRef.current?.kickPeer(id)}
+                  onDisconnectPeer={(id) => engineRef.current?.disconnectPeer(id)}
                 />
 
                 <TrackersPanel

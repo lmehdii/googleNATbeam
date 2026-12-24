@@ -6,12 +6,15 @@ import {
   buildInviteUrl,
   canProcessBinaryChunk,
   canProcessControlMessage,
+  canonicalHostPayload,
   canonicalizeWssUrl,
+  chunkAadBytes,
   computeChunkSize,
   decodeDirectSignal,
   encodeDirectSignal,
   generatePeerId,
   generateRoomCode,
+  isPrivateLanHttpUrl,
   isValidRoomCode,
   mergeTrackers,
   packBinaryChunk,
@@ -24,12 +27,16 @@ import {
 import {
   aesGcmDecrypt,
   aesGcmEncrypt,
+  computePairwiseSasWords,
   computeSasWords,
   decryptControlMessage,
   deriveInfoHashRaw,
+  generateIdentityKeypair,
   generateRoomKeyB64u,
   importAes256Key,
   sha256Hex,
+  signPayloadBytes,
+  verifyPayloadBytes,
 } from './crypto';
 
 test('room code matches XXXX-XXXX format and excludes ambiguous characters', () => {
@@ -52,36 +59,66 @@ test('peer ID uses -NB0001- prefix and 20-byte length', () => {
   assert.match(peerId.slice(8), /^[A-Za-z0-9]{12}$/);
 });
 
-test('invite URL builder uses configured base URL and preserves #k= fragment', () => {
+test('invite URL builder uses configured base URL and preserves #k= and #h= fragment', () => {
   const key = generateRoomKeyB64u();
-  const url = buildInviteUrl(DEFAULT_WEB_BASE_URL, 'abcd-efgh', key);
-  assert.equal(url, `https://lmehdi.netlify.app/?room=ABCD-EFGH#k=${encodeURIComponent(key)}`);
+  const hostPub = 'BK4F2aznO7oCOlf_Bui903TYTFsmNPAHSicJ_gjmnsWBl_F_uhuVTtgwRUZuYxHFvoVAx12DsFVCfUm8ONfLQe4';
+  const url = buildInviteUrl(DEFAULT_WEB_BASE_URL, 'abcd-efgh', key, hostPub);
+  assert.equal(
+    url,
+    `https://lmehdi.netlify.app/?room=ABCD-EFGH#k=${encodeURIComponent(key)}&h=${encodeURIComponent(hostPub)}`,
+  );
 
   const parsed = parseInviteInput(url);
-  assert.deepEqual(parsed, { room: 'ABCD-EFGH', key, hasKey: true });
+  assert.deepEqual(parsed, { room: 'ABCD-EFGH', key, hasKey: true, hostPub, hasHostPub: true });
 
   const bareParsed = parseInviteInput('xy23-45ab');
-  assert.deepEqual(bareParsed, { room: 'XY23-45AB', key: null, hasKey: false });
+  assert.deepEqual(bareParsed, { room: 'XY23-45AB', key: null, hasKey: false, hostPub: null, hasHostPub: false });
+
+  assert.equal(isPrivateLanHttpUrl('http://192.168.43.1:45457/'), 'http://192.168.43.1:45457/');
+  assert.equal(isPrivateLanHttpUrl('http://10.0.0.2:45457/?room=ABCD-2345'), 'http://10.0.0.2:45457/?room=ABCD-2345');
+  assert.equal(isPrivateLanHttpUrl('https://evil.example.com/'), null);
 });
 
-test('AES-256-GCM encrypt/decrypt round-trip and tamper rejection', async () => {
+test('AES-256-GCM encrypt/decrypt round-trip, AAD binding, and tamper rejection', async () => {
   const keyRaw = generateRoomKeyB64u();
   const key = await importAes256Key(keyRaw);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = new TextEncoder().encode('NATBeam direct transfer payload');
 
-  const ct = await aesGcmEncrypt(key, iv, plaintext);
+  const aad = chunkAadBytes('xfer-7', 4);
+  const ct = await aesGcmEncrypt(key, iv, plaintext, aad);
   assert.equal(ct.byteLength, plaintext.byteLength + 16);
 
-  const decrypted = await aesGcmDecrypt(key, iv, ct);
+  const decrypted = await aesGcmDecrypt(key, iv, ct, aad);
   assert.deepEqual(decrypted, plaintext);
+
+  await assert.rejects(() => aesGcmDecrypt(key, iv, ct, chunkAadBytes('xfer-7', 5)));
+  await assert.rejects(() => aesGcmDecrypt(key, iv, ct, chunkAadBytes('xfer-8', 4)));
 
   const tampered = ct.slice();
   tampered[tampered.byteLength - 1] ^= 0x01;
-  await assert.rejects(() => aesGcmDecrypt(key, iv, tampered));
+  await assert.rejects(() => aesGcmDecrypt(key, iv, tampered, aad));
 
   const wrongKey = await importAes256Key(generateRoomKeyB64u());
-  await assert.rejects(() => aesGcmDecrypt(wrongKey, iv, ct));
+  await assert.rejects(() => aesGcmDecrypt(wrongKey, iv, ct, aad));
+});
+
+test('ECDSA P-256 identity signatures and pairwise SAS words', async () => {
+  const host = await generateIdentityKeypair();
+  const guest = await generateIdentityKeypair();
+  const attacker = await generateIdentityKeypair();
+  const payload = canonicalHostPayload('host:approved', 'ABCD-2345', host.pubB64u, 'guest-1', 1, 1700000000000);
+  const sig = await signPayloadBytes(host.privateKey, payload);
+  assert.equal(await verifyPayloadBytes(host.pubB64u, payload, sig), true);
+  assert.equal(await verifyPayloadBytes(attacker.pubB64u, payload, sig), false);
+  const wrongTarget = canonicalHostPayload('host:approved', 'ABCD-2345', host.pubB64u, 'guest-2', 1, 1700000000000);
+  assert.equal(await verifyPayloadBytes(host.pubB64u, wrongTarget, sig), false);
+
+  const sasA = await computePairwiseSasWords('ABCD-2345', host.pubB64u, guest.pubB64u);
+  const sasB = await computePairwiseSasWords('ABCD-2345', guest.pubB64u, host.pubB64u);
+  const sasC = await computePairwiseSasWords('ABCD-2345', host.pubB64u, attacker.pubB64u);
+  assert.deepEqual(sasA, sasB);
+  assert.notDeepEqual(sasA, sasC);
 });
 
 test('encrypted control message envelope matches _wt format', async () => {
@@ -142,20 +179,35 @@ test('adaptive chunk size picks 192 KB on large SCTP and safe <= 64 KB fallback'
   assert.equal(computeChunkSize(undefined), 64 * 1024 - 256);
 });
 
-test('NB1/NB2 direct handshake compression round-trips both deflated and raw JSON', () => {
+test('NB1/NB2 direct handshake compression round-trips room, key, hostPub, and guestPub', () => {
   const sampleSdp = 'v=0\r\no=- 12345 2 IN IP4 127.0.0.1\r\ns=-\r\na=ice-ufrag:abcd\r\n'.repeat(4);
-  const offerZ = encodeDirectSignal('NB1', sampleSdp, false);
+  const key = generateRoomKeyB64u();
+  const offerZ = encodeDirectSignal('NB1', sampleSdp, { room: 'abcd-2345', key, hostPub: 'host-pub-1' });
   assert.equal(offerZ.startsWith('NB1:z:'), true);
-  assert.deepEqual(decodeDirectSignal(offerZ), { kind: 'NB1', sdp: sampleSdp });
+  assert.deepEqual(decodeDirectSignal(offerZ), {
+    kind: 'NB1',
+    sdp: sampleSdp,
+    room: 'ABCD-2345',
+    key,
+    hostPub: 'host-pub-1',
+    guestPub: null,
+  });
 
-  const answerR = encodeDirectSignal('NB2', sampleSdp, true);
+  const answerR = encodeDirectSignal('NB2', sampleSdp, { guestPub: 'guest-pub-1' }, true);
   assert.equal(answerR.startsWith('NB2:r:'), true);
-  assert.deepEqual(decodeDirectSignal(answerR), { kind: 'NB2', sdp: sampleSdp });
+  assert.deepEqual(decodeDirectSignal(answerR), {
+    kind: 'NB2',
+    sdp: sampleSdp,
+    room: null,
+    key: null,
+    hostPub: null,
+    guestPub: 'guest-pub-1',
+  });
 
   assert.equal(decodeDirectSignal('INVALID:token'), null);
 });
 
-test('deterministic Host tie-breaker uses earlier createdAt then smaller instanceId', () => {
+test('deterministic Host tie-breaker never promotes two guests to Host', () => {
   assert.equal(
     resolveHostTieBreaker(
       { isHost: true, createdAt: 100, instanceId: 'bbb' },
@@ -174,6 +226,13 @@ test('deterministic Host tie-breaker uses earlier createdAt then smaller instanc
     resolveHostTieBreaker(
       { isHost: true, createdAt: 100, instanceId: 'bbb' },
       { isHost: true, createdAt: 100, instanceId: 'aaa' },
+    ),
+    false,
+  );
+  assert.equal(
+    resolveHostTieBreaker(
+      { isHost: false, createdAt: 50, instanceId: 'aaa' },
+      { isHost: false, createdAt: 200, instanceId: 'zzz' },
     ),
     false,
   );

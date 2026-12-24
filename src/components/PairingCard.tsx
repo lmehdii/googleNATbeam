@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, Copy, Link2, QrCode, ScanLine, X } from 'lucide-react';
+import { Check, Copy, Link2, Power, QrCode, ScanLine, X } from 'lucide-react';
 import { parseInviteInput } from '../core/protocol';
 
 interface PairingCardProps {
@@ -9,7 +9,8 @@ interface PairingCardProps {
   onCopyLink: () => Promise<boolean>;
   onShowQr: () => void;
   onScanQr: () => void;
-  onJoinRoom: (room: string, key: string | null) => void;
+  onJoinRoom: (room: string, key: string | null, hostPub: string | null) => void;
+  onEndSession: () => void;
 }
 
 export const PairingCard: React.FC<PairingCardProps> = ({
@@ -20,6 +21,7 @@ export const PairingCard: React.FC<PairingCardProps> = ({
   onShowQr,
   onScanQr,
   onJoinRoom,
+  onEndSession,
 }) => {
   const [roomCopied, setRoomCopied] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
@@ -53,10 +55,10 @@ export const PairingCard: React.FC<PairingCardProps> = ({
     setJoinError('');
     setJoinValue('');
     setJoinOpen(false);
-    onJoinRoom(parsed.room, parsed.key);
+    onJoinRoom(parsed.room, parsed.key, parsed.hostPub);
   };
 
-  const sasLabel = sasWords.length >= 2 ? `${sasWords[0]}-${sasWords[1]}` : '—';
+  const sasLabel = sasWords.length >= 3 ? `${sasWords[0]}-${sasWords[1]}-${sasWords[2]}` : 'waiting for peer';
 
   return (
     <section
@@ -151,24 +153,36 @@ export const PairingCard: React.FC<PairingCardProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setJoinOpen((prev) => !prev);
-            setJoinError('');
-          }}
-          aria-expanded={joinOpen}
-          className="hidden min-h-[44px] items-center gap-2 rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:inline-flex cursor-pointer"
-        >
-          {joinOpen ? (
-            <>
-              <X className="h-4 w-4 text-ink-secondary" aria-hidden="true" />
-              <span>Close</span>
-            </>
-          ) : (
-            <span>Join Room</span>
-          )}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setJoinOpen((prev) => !prev);
+              setJoinError('');
+            }}
+            aria-expanded={joinOpen}
+            className="hidden min-h-[44px] items-center gap-2 rounded-xl border border-line bg-surface px-4 text-sm font-semibold text-ink transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 sm:inline-flex cursor-pointer"
+          >
+            {joinOpen ? (
+              <>
+                <X className="h-4 w-4 text-ink-secondary" aria-hidden="true" />
+                <span>Close</span>
+              </>
+            ) : (
+              <span>Join Room</span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onEndSession}
+            title="Close all connections and wipe keys and files from memory"
+            className="inline-flex min-h-[44px] flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl border border-line bg-surface px-3.5 text-xs sm:text-sm font-semibold text-ink-secondary transition-colors hover:border-bad/40 hover:bg-bad-soft hover:text-bad whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Power className="h-4 w-4" aria-hidden="true" />
+            <span>End Session</span>
+          </button>
+        </div>
       </div>
 
       {joinOpen && (

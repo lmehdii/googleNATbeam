@@ -38,7 +38,10 @@ data class PeerState(
     val rttMs: Int? = null,
     val verified: Boolean = false,
     val admission: PeerAdmission = PeerAdmission.PENDING,
-    val remoteIsHost: Boolean = false
+    val remoteIsHost: Boolean = false,
+    val pub: String = "",
+    val sasWords: String = "",
+    val lastSeenAt: Long = System.currentTimeMillis()
 )
 
 data class TransferState(
@@ -87,7 +90,9 @@ data class AppSettings(
     val deviceName: String = "Android Phone",
     val customTrackers: List<String> = emptyList(),
     val turn: TurnSettings = TurnSettings(),
-    val autoAccept: Boolean = false
+    val autoAccept: Boolean = false,
+    val preferredHotspotSsid: String = "NATBeam-Hotspot",
+    val preferredHotspotPassword: String = ""
 )
 
 data class QueuedShareFile(
@@ -112,6 +117,7 @@ data class NatBeamUiState(
     val roomCode: String = "",
     val sasWords: String = "—",
     val isHost: Boolean = true,
+    val sessionClosed: Boolean = false,
     val isOffline: Boolean = false,
     val blockedReason: String = "",
     val lanRaceActive: Boolean = false,

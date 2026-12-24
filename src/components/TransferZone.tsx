@@ -9,7 +9,9 @@ interface TransferZoneProps {
   transfers: TransferItem[];
   onSendFiles: (files: FileList | File[]) => void;
   onCancelTransfer: (id: string) => void;
+  onSaveAndClearTransfer: (id: string) => void;
   onDiscardTransfer: (id: string) => void;
+  onClearFinished: () => void;
 }
 
 function progressToneClass(status: TransferItem['status']): string {
@@ -42,10 +44,15 @@ export const TransferZone: React.FC<TransferZoneProps> = ({
   transfers,
   onSendFiles,
   onCancelTransfer,
+  onSaveAndClearTransfer,
   onDiscardTransfer,
+  onClearFinished,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
+  const hasFinished = transfers.some(
+    (t) => t.status !== 'starting' && t.status !== 'active' && t.status !== 'verifying',
+  );
 
   const heading = canSend
     ? 'Drop files to send peer-to-peer'
@@ -118,10 +125,21 @@ export const TransferZone: React.FC<TransferZoneProps> = ({
         className="rounded-2xl border border-line bg-surface p-5"
       >
         <div className="mb-3 flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-ink">Transfers</h2>
-          <span className="font-mono text-xs text-ink-tertiary tabular-nums">
-            {transfers.length}
-          </span>
+          <div className="flex items-center gap-2">
+            <h2 className="text-sm font-semibold text-ink">Transfers</h2>
+            <span className="font-mono text-xs text-ink-tertiary tabular-nums">
+              {transfers.length}
+            </span>
+          </div>
+          {hasFinished && (
+            <button
+              type="button"
+              onClick={onClearFinished}
+              className="min-h-[30px] rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink cursor-pointer"
+            >
+              Clear Finished
+            </button>
+          )}
         </div>
 
         {transfers.length === 0 ? (
@@ -136,26 +154,36 @@ export const TransferZone: React.FC<TransferZoneProps> = ({
                   <span className="min-w-0 truncate text-sm font-semibold text-ink">
                     {item.name}
                   </span>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    {item.canSave && item.blobUrl && (
+                  <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                    {item.canSave && item.blobUrl && item.status !== 'saved' && (
+                      <button
+                        type="button"
+                        onClick={() => onSaveAndClearTransfer(item.id)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-brand px-2.5 text-xs font-semibold text-white hover:bg-brand-hover whitespace-nowrap cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Save & Clear</span>
+                      </button>
+                    )}
+                    {item.canSave && item.blobUrl && item.status === 'saved' && (
                       <a
                         href={item.blobUrl}
                         download={item.name}
                         className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-semibold text-brand hover:bg-brand-soft whitespace-nowrap"
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Save</span>
+                        <span>Save Again</span>
                       </a>
                     )}
                     {item.canDiscard && (
                       <button
                         type="button"
                         onClick={() => onDiscardTransfer(item.id)}
-                        aria-label={`Clear ${item.name} from memory`}
+                        aria-label={`Free memory for ${item.name}`}
                         className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:border-bad/30 hover:bg-bad-soft hover:text-bad whitespace-nowrap cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Clear</span>
+                        <span>Free Memory</span>
                       </button>
                     )}
                     {item.canCancel && (

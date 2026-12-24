@@ -673,7 +673,7 @@ class LocalWebServer(
 
         private fun sendFrame(opcode: Int, payload: ByteArray): Boolean {
             if (!open || socket.isClosed) return false
-            return runCatching {
+            return try {
                 synchronized(out) {
                     out.writeByte(0x80 or opcode)
                     val len = payload.size
@@ -692,7 +692,9 @@ class LocalWebServer(
                     out.flush()
                 }
                 true
-            }.getOrElse {
+            } catch (_: android.os.NetworkOnMainThreadException) {
+                false
+            } catch (_: Exception) {
                 open = false
                 false
             }

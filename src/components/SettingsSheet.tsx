@@ -33,6 +33,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [turnUser, setTurnUser] = useState(settings.turn.username);
   const [turnPass, setTurnPass] = useState(settings.turn.credential);
   const [autoAccept, setAutoAccept] = useState(settings.autoAccept);
+  const [autoSaveFiles, setAutoSaveFiles] = useState(settings.autoSaveFiles);
   const [error, setError] = useState('');
   const [cacheCleared, setCacheCleared] = useState(false);
 
@@ -46,6 +47,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     setTurnUser(settings.turn.username);
     setTurnPass(settings.turn.credential);
     setAutoAccept(settings.autoAccept);
+    setAutoSaveFiles(settings.autoSaveFiles);
     setError('');
     setCacheCleared(false);
   }, [open, settings]);
@@ -86,6 +88,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
         credential: turnPass,
       },
       autoAccept,
+      autoSaveFiles,
     };
 
     const reconnect =
@@ -239,6 +242,21 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
               type="checkbox"
               checked={autoAccept}
               onChange={(e) => setAutoAccept(e.target.checked)}
+              className="h-4 w-4 accent-brand cursor-pointer"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-canvas p-4">
+            <div>
+              <span className="block text-xs font-semibold text-ink">Auto-save received files</span>
+              <span className="block text-xs text-ink-tertiary">
+                Automatically start browser download after verification. Use Free Memory to release RAM afterwards.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoSaveFiles}
+              onChange={(e) => setAutoSaveFiles(e.target.checked)}
               className="h-4 w-4 accent-brand cursor-pointer"
             />
           </label>

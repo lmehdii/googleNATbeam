@@ -145,4 +145,65 @@ class NatBeamProtocolTest {
         assertEquals(12, t1.length)
         assertFalse(t1 == t2)
     }
+
+    @Test
+    fun v2CryptoAadEcdsaEcdhPairwiseSasAndDirectSignalExtras() {
+        // Guest-guest tie-breaker must NEVER promote a guest to host
+        assertFalse(NatBeamProtocol.resolveHostWins(false, 100L, "aaa", false, 200L, "bbb"))
+        assertFalse(NatBeamProtocol.resolveHostWins(false, 200L, "bbb", false, 100L, "aaa"))
+
+        // AES-GCM chunk AAD rejects wrong index or wrong transfer ID
+        val key = NatBeamCrypto.generateRoomKeyBytes()
+        val iv = NatBeamCrypto.randomIv()
+        val plain = "aad-bound-chunk".toByteArray(Charsets.UTF_8)
+        val aadGood = NatBeamProtocol.chunkAadBytes("xfer-1", 3L)
+        val ct = NatBeamCrypto.encryptAesGcm(key, iv, plain, aadGood)
+        assertArrayEquals(plain, NatBeamCrypto.decryptAesGcm(key, iv, ct, aadGood))
+        val wrongIdx = runCatching { NatBeamCrypto.decryptAesGcm(key, iv, ct, NatBeamProtocol.chunkAadBytes("xfer-1", 4L)) }
+        val wrongId = runCatching { NatBeamCrypto.decryptAesGcm(key, iv, ct, NatBeamProtocol.chunkAadBytes("xfer-2", 3L)) }
+        assertTrue(wrongIdx.isFailure)
+        assertTrue(wrongId.isFailure)
+
+        // ECDSA P-256 sign/verify over canonical host payload
+        val hostKp = NatBeamCrypto.generateP256KeyPair()
+        val otherKp = NatBeamCrypto.generateP256KeyPair()
+        val hostPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(hostKp.public)
+        val otherPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(otherKp.public)
+        val payload = NatBeamProtocol.canonicalHostPayload("host:approved", "ABCD-2345", hostPub, "guest-1", 1L, 1700000000000L)
+        val sig = NatBeamCrypto.signP256B64u(hostKp.private, payload)
+        assertTrue(NatBeamCrypto.verifyP256B64u(hostPub, payload, sig))
+        assertFalse(NatBeamCrypto.verifyP256B64u(otherPub, payload, sig))
+        val wrongTarget = NatBeamProtocol.canonicalHostPayload("host:approved", "ABCD-2345", hostPub, "guest-2", 1L, 1700000000000L)
+        assertFalse(NatBeamCrypto.verifyP256B64u(hostPub, wrongTarget, sig))
+
+        // ECDH shared secret symmetry & derived per-session key
+        val hostEph = NatBeamCrypto.generateP256KeyPair()
+        val guestEph = NatBeamCrypto.generateP256KeyPair()
+        val hostEphPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(hostEph.public)
+        val guestEphPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(guestEph.public)
+        val s1 = NatBeamCrypto.ecdhSharedX32(hostEph.private, guestEphPub)
+        val s2 = NatBeamCrypto.ecdhSharedX32(guestEph.private, hostEphPub)
+        assertArrayEquals(s1, s2)
+        val kA = NatBeamCrypto.derivePairSessionKey("ABCD-2345", s1, hostEphPub, guestEphPub)
+        val kB = NatBeamCrypto.derivePairSessionKey("ABCD-2345", s2, guestEphPub, hostEphPub)
+        assertArrayEquals(kA, kB)
+
+        // Pairwise SAS symmetry & uniqueness
+        val sas1 = NatBeamCrypto.computePairwiseSasWords("ABCD-2345", hostPub, otherPub)
+        val sas2 = NatBeamCrypto.computePairwiseSasWords("ABCD-2345", otherPub, hostPub)
+        assertEquals(sas1, sas2)
+        assertEquals(4, sas1.size)
+
+        // NB1 carries room, key, and hostPub; invite URL carries #h=
+        val keyB64u = NatBeamCrypto.encodeBase64Url(key)
+        val nb1 = NatBeamProtocol.encodeDirectSignal("NB1", "v=0\r\ns=-\r\n", room = "ABCD-2345", key = keyB64u, hostPub = hostPub)
+        val decoded = NatBeamProtocol.decodeDirectSignalDetails(nb1)
+        assertNotNull(decoded)
+        assertEquals("ABCD-2345", decoded?.room)
+        assertEquals(keyB64u, decoded?.key)
+        assertEquals(hostPub, decoded?.hostPub)
+        val invite = NatBeamProtocol.buildInviteUrl("https://lmehdi.netlify.app", "ABCD-2345", keyB64u, hostPub)
+        val parsedInvite = NatBeamProtocol.parseInviteInput(invite)
+        assertEquals(hostPub, parsedInvite?.hostPub)
+    }
 }

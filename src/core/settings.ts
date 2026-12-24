@@ -11,6 +11,14 @@ import type { AppSettings } from './types';
 const SETTINGS_KEY = 'natbeam_settings_v1';
 const FEED_KEY = 'natbeam_tracker_feed_v1';
 const HOST_ROOM_KEY = 'natbeam_host_room';
+const HOST_IDENTITY_KEY = 'natbeam_host_identity_v2';
+
+export interface PersistedHostIdentity {
+  room: string;
+  privJwk: JsonWebKey;
+  pubB64u: string;
+  seq: number;
+}
 
 export interface CachedTrackerFeed {
   urls: string[];
@@ -30,6 +38,7 @@ export function loadSettings(): AppSettings {
       credential: '',
     },
     autoAccept: false,
+    autoSaveFiles: true,
   };
 
   try {
@@ -53,6 +62,7 @@ export function loadSettings(): AppSettings {
         credential: typeof parsed.turn?.credential === 'string' ? parsed.turn.credential : '',
       },
       autoAccept: Boolean(parsed.autoAccept),
+      autoSaveFiles: parsed.autoSaveFiles !== false,
     };
   } catch {
     return defaults;
@@ -73,6 +83,7 @@ export function saveSettings(settings: AppSettings): AppSettings {
       credential: settings.turn.credential,
     },
     autoAccept: Boolean(settings.autoAccept),
+    autoSaveFiles: settings.autoSaveFiles !== false,
   };
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitized));
@@ -126,6 +137,43 @@ export function persistHostRoom(roomCode: string | null): void {
       sessionStorage.setItem(HOST_ROOM_KEY, roomCode.trim().toUpperCase());
     } else {
       sessionStorage.removeItem(HOST_ROOM_KEY);
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
+
+export function loadPersistedHostIdentity(): PersistedHostIdentity | null {
+  try {
+    const raw = sessionStorage.getItem(HOST_IDENTITY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedHostIdentity>;
+    if (
+      typeof parsed.room === 'string' &&
+      parsed.room.trim() &&
+      parsed.privJwk &&
+      typeof parsed.pubB64u === 'string' &&
+      parsed.pubB64u.trim()
+    ) {
+      return {
+        room: parsed.room.trim().toUpperCase(),
+        privJwk: parsed.privJwk,
+        pubB64u: parsed.pubB64u.trim(),
+        seq: typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistHostIdentity(identity: PersistedHostIdentity | null): void {
+  try {
+    if (identity) {
+      sessionStorage.setItem(HOST_IDENTITY_KEY, JSON.stringify(identity));
+    } else {
+      sessionStorage.removeItem(HOST_IDENTITY_KEY);
     }
   } catch {
     // Ignore sessionStorage errors

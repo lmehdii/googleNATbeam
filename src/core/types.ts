@@ -41,6 +41,9 @@ export interface PeerInfo {
   admission: PeerAdmissionState;
   remoteIsHost: boolean;
   transport: 'webrtc' | 'lan';
+  pub: string | null;
+  sasWords: [string, string, string, string] | null;
+  lastSeenAt: number;
 }
 
 export interface TransferItem {
@@ -90,6 +93,7 @@ export interface AppSettings {
   customTrackers: string[];
   turn: TurnConfig;
   autoAccept: boolean;
+  autoSaveFiles: boolean;
 }
 
 export interface ControlEnvelope {
@@ -97,6 +101,15 @@ export interface ControlEnvelope {
     iv: string;
     ct: string;
   };
+}
+
+export interface SignedHostFields {
+  room: string;
+  hostPub: string;
+  targetInstanceId: string;
+  seq: number;
+  issuedAt: number;
+  sig: string;
 }
 
 export type ControlMessage =
@@ -109,16 +122,20 @@ export type ControlMessage =
       isHost: boolean;
       createdAt: number;
       instanceId: string;
+      pub: string;
     }
-  | {
+  | ({
       kind: 'host:approved';
       name: string;
       deviceType: DeviceType;
       os: string;
       browser: string;
-    }
-  | { kind: 'host:declined' }
-  | { kind: 'host:kicked' }
+    } & SignedHostFields)
+  | ({ kind: 'host:declined' } & SignedHostFields)
+  | ({ kind: 'host:kicked' } & SignedHostFields)
+  | { kind: 'ping'; ts: number }
+  | { kind: 'pong'; ts: number }
+  | { kind: 'bye'; reason?: string }
   | {
       kind: 'note';
       id: string;

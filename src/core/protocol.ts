@@ -133,16 +133,24 @@ export function normalizeWebBaseUrl(raw: string): string {
   }
 }
 
-export function buildInviteUrl(baseUrl: string, roomCode: string, keyB64u: string): string {
+export function buildInviteUrl(
+  baseUrl: string,
+  roomCode: string,
+  keyB64u: string,
+  hostPubB64u?: string | null,
+): string {
   const base = normalizeWebBaseUrl(baseUrl);
   const normalizedRoom = normalizeRoomCode(roomCode);
-  return `${base}?room=${encodeURIComponent(normalizedRoom)}#k=${encodeURIComponent(keyB64u)}`;
+  const hostPart = hostPubB64u && hostPubB64u.trim() ? `&h=${encodeURIComponent(hostPubB64u.trim())}` : '';
+  return `${base}?room=${encodeURIComponent(normalizedRoom)}#k=${encodeURIComponent(keyB64u)}${hostPart}`;
 }
 
 export interface ParsedInvite {
   room: string;
   key: string | null;
   hasKey: boolean;
+  hostPub: string | null;
+  hasHostPub: boolean;
 }
 
 export function parseInviteInput(raw: string): ParsedInvite | null {
@@ -155,11 +163,16 @@ export function parseInviteInput(raw: string): ParsedInvite | null {
       const roomParam = url.searchParams.get('room');
       const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
       const keyParam = hashParams.get('k');
+      const hostPubParam = hashParams.get('h');
       if (roomParam && roomParam.trim().length > 0) {
+        const cleanKey = keyParam && keyParam.trim().length > 0 ? keyParam.trim() : null;
+        const cleanHostPub = hostPubParam && hostPubParam.trim().length > 0 ? hostPubParam.trim() : null;
         return {
           room: normalizeRoomCode(roomParam),
-          key: keyParam && keyParam.trim().length > 0 ? keyParam.trim() : null,
-          hasKey: Boolean(keyParam && keyParam.trim().length > 0),
+          key: cleanKey,
+          hasKey: Boolean(cleanKey),
+          hostPub: cleanHostPub,
+          hasHostPub: Boolean(cleanHostPub),
         };
       }
     } catch {
@@ -169,9 +182,26 @@ export function parseInviteInput(raw: string): ParsedInvite | null {
 
   const normalized = normalizeRoomCode(trimmed);
   if (/^[A-Z0-9-]{4,16}$/.test(normalized)) {
-    return { room: normalized, key: null, hasKey: false };
+    return { room: normalized, key: null, hasKey: false, hostPub: null, hasHostPub: false };
   }
   return null;
+}
+
+export function isPrivateLanHttpUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const h = u.hostname;
+    const isPrivate =
+      /^192\.168\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h) ||
+      h === 'localhost';
+    return isPrivate ? u.toString() : null;
+  } catch {
+    return null;
+  }
 }
 
 export function canonicalizeWssUrl(raw: string): string | null {
@@ -301,8 +331,69 @@ export function unpackBinaryChunk(packet: Uint8Array): UnpackedChunk {
   };
 }
 
-export function encodeDirectSignal(kind: 'NB1' | 'NB2', sdp: string, forceRaw = false): string {
-  const payload = TEXT_ENCODER.encode(JSON.stringify({ s: sdp }));
+export function chunkAadBytes(id: string, chunkIndex: number): Uint8Array {
+  return TEXT_ENCODER.encode(`natbeam-chunk-v2|${id}|${chunkIndex >>> 0}`);
+}
+
+export function canonicalHostPayload(
+  kind: 'host:approved' | 'host:declined' | 'host:kicked',
+  room: string,
+  hostPub: string,
+  targetInstanceId: string,
+  seq: number,
+  issuedAt: number,
+): Uint8Array {
+  return TEXT_ENCODER.encode(
+    `natbeam-host-v2|${kind}|${normalizeRoomCode(room)}|${hostPub}|${targetInstanceId}|${seq}|${issuedAt}`,
+  );
+}
+
+export function canonicalPairAckPayload(
+  room: string,
+  hostPub: string,
+  hostEcdhPub: string,
+  clientIdPub: string,
+  clientEcdhPub: string,
+  issuedAt: number,
+): Uint8Array {
+  return TEXT_ENCODER.encode(
+    `natbeam-pair-v2|${normalizeRoomCode(room)}|${hostPub}|${hostEcdhPub}|${clientIdPub}|${clientEcdhPub}|${issuedAt}`,
+  );
+}
+
+export interface DirectSignalExtras {
+  room?: string;
+  key?: string;
+  hostPub?: string;
+  guestPub?: string;
+}
+
+export interface DecodedDirectSignal {
+  kind: 'NB1' | 'NB2';
+  sdp: string;
+  room: string | null;
+  key: string | null;
+  hostPub: string | null;
+  guestPub: string | null;
+}
+
+export function encodeDirectSignal(
+  kind: 'NB1' | 'NB2',
+  sdp: string,
+  extrasOrForceRaw: DirectSignalExtras | boolean = false,
+  forceRawArg = false,
+): string {
+  const extras = typeof extrasOrForceRaw === 'object' && extrasOrForceRaw !== null ? extrasOrForceRaw : {};
+  const forceRaw = typeof extrasOrForceRaw === 'boolean' ? extrasOrForceRaw : forceRawArg;
+  const obj: Record<string, string> = { s: sdp };
+  if (kind === 'NB1') {
+    if (extras.room) obj.r = normalizeRoomCode(extras.room);
+    if (extras.key) obj.k = extras.key;
+    if (extras.hostPub) obj.h = extras.hostPub;
+  } else if (extras.guestPub) {
+    obj.p = extras.guestPub;
+  }
+  const payload = TEXT_ENCODER.encode(JSON.stringify(obj));
   if (forceRaw) {
     return `${kind}:r:${toBase64Url(payload)}`;
   }
@@ -314,16 +405,29 @@ export function encodeDirectSignal(kind: 'NB1' | 'NB2', sdp: string, forceRaw = 
   }
 }
 
-export function decodeDirectSignal(token: string): { kind: 'NB1' | 'NB2'; sdp: string } | null {
+export function decodeDirectSignal(token: string): DecodedDirectSignal | null {
   const match = token.trim().match(/^(NB1|NB2):(z|r):([A-Za-z0-9_-]+)$/);
   if (!match) return null;
   const kind = match[1] as 'NB1' | 'NB2';
   const mode = match[2];
   const rawBytes = fromBase64Url(match[3]);
   const jsonBytes = mode === 'z' ? inflateSync(rawBytes) : rawBytes;
-  const parsed = JSON.parse(TEXT_DECODER.decode(jsonBytes)) as { s?: unknown };
+  const parsed = JSON.parse(TEXT_DECODER.decode(jsonBytes)) as {
+    s?: unknown;
+    r?: unknown;
+    k?: unknown;
+    h?: unknown;
+    p?: unknown;
+  };
   if (typeof parsed.s !== 'string' || !parsed.s.trim()) return null;
-  return { kind, sdp: parsed.s };
+  return {
+    kind,
+    sdp: parsed.s,
+    room: typeof parsed.r === 'string' && parsed.r.trim() ? normalizeRoomCode(parsed.r) : null,
+    key: typeof parsed.k === 'string' && parsed.k.trim() ? parsed.k.trim() : null,
+    hostPub: typeof parsed.h === 'string' && parsed.h.trim() ? parsed.h.trim() : null,
+    guestPub: typeof parsed.p === 'string' && parsed.p.trim() ? parsed.p.trim() : null,
+  };
 }
 
 export function resolveHostTieBreaker(
@@ -336,10 +440,15 @@ export function resolveHostTieBreaker(
     }
     return self.instanceId < remote.instanceId;
   }
+  // Two guests must NEVER promote one of themselves to Host.
   if (!self.isHost && !remote.isHost) {
-    return self.instanceId < remote.instanceId;
+    return false;
   }
   return self.isHost;
+}
+
+export function isHostControlKind(kind: string): boolean {
+  return kind === 'host:approved' || kind === 'host:declined' || kind === 'host:kicked';
 }
 
 const PRE_ADMISSION_KINDS = new Set([
@@ -347,6 +456,9 @@ const PRE_ADMISSION_KINDS = new Set([
   'host:approved',
   'host:declined',
   'host:kicked',
+  'ping',
+  'pong',
+  'bye',
 ]);
 
 export function canProcessControlMessage(
