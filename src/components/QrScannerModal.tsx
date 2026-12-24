@@ -31,7 +31,11 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({ open, onScan, on
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' } },
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          },
           audio: false,
         });
         if (stopped) {

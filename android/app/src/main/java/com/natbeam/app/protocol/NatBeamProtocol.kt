@@ -413,6 +413,31 @@ object NatBeamProtocol {
         else -> selfIsHost
     }
 
+    /**
+     * Pure deterministic duplicate-channel tie-breaker matching src/core/protocol.ts.
+     * Returns true when incoming should replace existing (keep incoming, close existing):
+     *   1. approved always beats pending
+     *   2. direct LAN / Hotspot always beats WebRTC
+     *   3. lexicographically smaller initiatorId (UTF-16) wins
+     *   4. lexicographically smaller offerId (UTF-16) wins
+     */
+    fun shouldReplaceDuplicatePeer(
+        existingApproved: Boolean,
+        existingIsDirect: Boolean,
+        existingInitiatorId: String,
+        existingOfferId: String,
+        incomingApproved: Boolean,
+        incomingIsDirect: Boolean,
+        incomingInitiatorId: String,
+        incomingOfferId: String
+    ): Boolean {
+        if (incomingApproved != existingApproved) return incomingApproved
+        if (incomingIsDirect != existingIsDirect) return incomingIsDirect
+        if (incomingInitiatorId != existingInitiatorId) return incomingInitiatorId < existingInitiatorId
+        if (incomingOfferId != existingOfferId) return incomingOfferId < existingOfferId
+        return false
+    }
+
     fun canProcessControl(verified: Boolean, approved: Boolean, kind: String): Boolean {
         if (kind in PRE_ADMISSION_KINDS) return true
         return verified && approved

@@ -12,6 +12,7 @@ import {
   computeChunkSize,
   decodeDirectSignal,
   encodeDirectSignal,
+  generateOfferId,
   generatePeerId,
   generateRoomCode,
   isPrivateLanHttpUrl,
@@ -21,6 +22,7 @@ import {
   parseInviteInput,
   resolveHostTieBreaker,
   sanitizeFileName,
+  shouldReplaceDuplicatePeer,
   sortTrackersByStatusAndLatency,
   unpackBinaryChunk,
 } from './protocol';
@@ -288,4 +290,37 @@ test('filename sanitization removes path separators and SHA-256 produces 64 hex 
   const digest = await sha256Hex(new TextEncoder().encode('natbeam'));
   assert.equal(digest.length, 64);
   assert.match(digest, /^[0-9a-f]{64}$/);
+});
+
+test('generateOfferId emits 20 printable ASCII chars safe for cross-platform signaling', () => {
+  const oid = generateOfferId();
+  assert.equal(oid.length, 20);
+  assert.match(oid, /^[A-Za-z0-9]{20}$/);
+});
+
+test('shouldReplaceDuplicatePeer picks the exact same winner from both PC and Phone perspectives', () => {
+  const pcOffer = { approved: false, isDirect: false, initiatorId: 'pc-aaa', offerId: 'o1' };
+  const phoneOffer = { approved: false, isDirect: false, initiatorId: 'ph-bbb', offerId: 'o2' };
+
+  // Regardless of arrival order, pcOffer (smaller initiatorId) always wins on BOTH devices.
+  assert.equal(shouldReplaceDuplicatePeer(phoneOffer, pcOffer), true);
+  assert.equal(shouldReplaceDuplicatePeer(pcOffer, phoneOffer), false);
+
+  // Already approved channel ALWAYS beats an unapproved duplicate (even direct LAN).
+  const approvedWebRtc = { approved: true, isDirect: false, initiatorId: 'ph-bbb', offerId: 'o9' };
+  const pendingDirect = { approved: false, isDirect: true, initiatorId: 'pc-aaa', offerId: 'o0' };
+  assert.equal(shouldReplaceDuplicatePeer(approvedWebRtc, pendingDirect), false);
+  assert.equal(shouldReplaceDuplicatePeer(pendingDirect, approvedWebRtc), true);
+
+  // Direct LAN beats WebRTC when neither is approved yet.
+  assert.equal(shouldReplaceDuplicatePeer(pcOffer, pendingDirect), true);
+  assert.equal(shouldReplaceDuplicatePeer(pendingDirect, pcOffer), false);
+
+  // Same initiator: smaller offerId wins deterministically.
+  const pcOffer2 = { approved: false, isDirect: false, initiatorId: 'pc-aaa', offerId: 'o9' };
+  assert.equal(shouldReplaceDuplicatePeer(pcOffer2, pcOffer), true);
+  assert.equal(shouldReplaceDuplicatePeer(pcOffer, pcOffer2), false);
+
+  // Exact tie keeps existing.
+  assert.equal(shouldReplaceDuplicatePeer(pcOffer, pcOffer), false);
 });

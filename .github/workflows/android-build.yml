@@ -29,10 +29,6 @@ concurrency:
 permissions:
   contents: write
 
-defaults:
-  run:
-    working-directory: android
-
 jobs:
   build:
     name: Test & Build APK
@@ -56,9 +52,11 @@ jobs:
 
       - name: Run Kotlin unit tests
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests }}
+        working-directory: android
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Debug APK
+        working-directory: android
         env:
           REQUESTED_ABI: ${{ inputs.abi || 'arm64-v8a' }}
           IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -78,22 +76,6 @@ jobs:
           name: NATBeam-debug-apk
           path: android/dist/NATBeam-debug.apk
           if-no-files-found: error
-
-      - name: Print failed test details to Job Summary
-        if: failure()
-        run: |
-          {
-            echo "## Unit Test Failure Details"
-            for f in app/build/test-results/testDebugUnitTest/TEST-*.xml; do
-              [ -f "$f" ] || continue
-              if grep -q '<failure' "$f"; then
-                echo "### $(basename "$f")"
-                echo '```xml'
-                grep -n -A 8 '<failure' "$f" || true
-                echo '```'
-              fi
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload test report (if failed)
         if: failure()
@@ -129,7 +111,7 @@ jobs:
           RELEASE_URL: "https://github.com/${{ github.repository }}/releases/tag/latest-debug"
           APK_ABI: ${{ startsWith(github.ref, 'refs/tags/v') && 'universal' || (inputs.abi || 'arm64-v8a') }}
         run: |
-          APK_SIZE=$(du -h dist/NATBeam-debug.apk | cut -f1)
+          APK_SIZE=$(du -h android/dist/NATBeam-debug.apk | cut -f1)
           {
             echo "## NATBeam Debug APK Ready"
             echo ""
@@ -160,6 +142,7 @@ jobs:
 
       - name: Build Signed Release APK (when keystore secret is configured)
         if: steps.keystore.outputs.enabled == 'true'
+        working-directory: android
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}

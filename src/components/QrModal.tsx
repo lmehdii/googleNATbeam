@@ -30,8 +30,8 @@ export const QrModal: React.FC<QrModalProps> = ({
     let cancelled = false;
     QRCode.toString(payload, {
       type: 'svg',
-      errorCorrectionLevel: payload.length > 260 ? 'L' : 'M',
-      margin: 2,
+      errorCorrectionLevel: payload.length > 110 ? 'L' : 'M',
+      margin: 3,
       color: {
         dark: '#0f172a',
         light: '#ffffff',
@@ -85,7 +85,7 @@ export const QrModal: React.FC<QrModalProps> = ({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[2px]"
     >
-      <div className="w-full max-w-sm rounded-2xl border border-line bg-surface p-6 shadow-xl">
+      <div className="w-full max-w-md rounded-2xl border border-line bg-surface p-6 shadow-xl">
         <div className="flex items-start justify-between gap-3">
           <div>
             <h2 id="qr-modal-title" className="text-base font-semibold text-ink">
@@ -108,7 +108,7 @@ export const QrModal: React.FC<QrModalProps> = ({
             <p className="py-8 text-center text-xs text-ink-secondary">{error}</p>
           ) : (
             <div
-              className="h-60 w-60 [&>svg]:h-full [&>svg]:w-full"
+              className="aspect-square h-72 w-72 max-w-full [&>svg]:h-full [&>svg]:w-full"
               aria-label="QR code image"
               // SVG generated locally by qrcode library from trusted invite URL
               dangerouslySetInnerHTML={{ __html: svgMarkup }}

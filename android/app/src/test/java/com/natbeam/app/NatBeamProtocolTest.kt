@@ -205,5 +205,31 @@ class NatBeamProtocolTest {
         val invite = NatBeamProtocol.buildInviteUrl("https://lmehdi.netlify.app", "ABCD-2345", keyB64u, hostPub)
         val parsedInvite = NatBeamProtocol.parseInviteInput(invite)
         assertEquals(hostPub, parsedInvite?.hostPub)
+
+        // Deterministic duplicate-peer tie-breaker matches Web protocol exactly
+        assertTrue(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = false, existingIsDirect = false, existingInitiatorId = "ph-bbb", existingOfferId = "o2",
+                incomingApproved = false, incomingIsDirect = false, incomingInitiatorId = "pc-aaa", incomingOfferId = "o1"
+            )
+        )
+        assertFalse(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = false, existingIsDirect = false, existingInitiatorId = "pc-aaa", existingOfferId = "o1",
+                incomingApproved = false, incomingIsDirect = false, incomingInitiatorId = "ph-bbb", incomingOfferId = "o2"
+            )
+        )
+        assertFalse(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = true, existingIsDirect = false, existingInitiatorId = "ph-bbb", existingOfferId = "o9",
+                incomingApproved = false, incomingIsDirect = true, incomingInitiatorId = "pc-aaa", incomingOfferId = "o0"
+            )
+        )
+        assertTrue(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = false, existingIsDirect = false, existingInitiatorId = "pc-aaa", existingOfferId = "o9",
+                incomingApproved = false, incomingIsDirect = false, incomingInitiatorId = "pc-aaa", incomingOfferId = "o2"
+            )
+        )
     }
 }

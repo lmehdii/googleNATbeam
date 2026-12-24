@@ -1974,7 +1974,7 @@ private fun QrCodeDialog(
     onCopy: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val bitmap = remember(data.payload) { QrCodeGenerator.generate(data.payload, 560) }
+    val bitmap = remember(data.payload) { QrCodeGenerator.generate(data.payload, 640) }
     val wifiBitmap = remember(data.wifiQr) {
         if (data.wifiQr.isNotBlank()) QrCodeGenerator.generate(data.wifiQr, 360) else null
     }
@@ -2006,7 +2006,7 @@ private fun QrCodeDialog(
                         bitmap = bitmap.asImageBitmap(),
                         contentDescription = "Pairing QR code",
                         modifier = Modifier
-                            .size(210.dp)
+                            .size(256.dp)
                             .border(1.dp, NatBeamColors.LineBorder, RoundedCornerShape(12.dp))
                             .padding(6.dp)
                     )

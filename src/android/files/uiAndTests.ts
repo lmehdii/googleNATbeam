@@ -15,12 +15,13 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 object QrCodeGenerator {
-    fun generate(content: String, sizePx: Int = 560): Bitmap? {
+    fun generate(content: String, sizePx: Int = 640): Bitmap? {
         if (content.isBlank()) return null
         return runCatching {
+            val ecLevel = if (content.length > 110) ErrorCorrectionLevel.L else ErrorCorrectionLevel.M
             val hints = mapOf(
-                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-                EncodeHintType.MARGIN to 2,
+                EncodeHintType.ERROR_CORRECTION to ecLevel,
+                EncodeHintType.MARGIN to 3,
                 EncodeHintType.CHARACTER_SET to "UTF-8"
             )
             val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
@@ -49,6 +50,9 @@ object QrCodeGenerator {
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.util.Size
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -56,8 +60,11 @@ import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -127,6 +134,7 @@ fun QrScannerScreen(
         )
     }
     var torchOn by remember { mutableStateOf(false) }
+    var zoomedIn by remember { mutableStateOf(false) }
     var galleryMessage by remember { mutableStateOf("") }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     val providerRef = remember { mutableStateOf<ProcessCameraProvider?>(null) }
@@ -228,6 +236,35 @@ fun QrScannerScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     val previewView = PreviewView(ctx)
+                    val scaleDetector = ScaleGestureDetector(
+                        ctx,
+                        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                                val cam = boundCamera ?: return false
+                                val state = cam.cameraInfo.zoomState.value ?: return false
+                                val next = (state.zoomRatio * detector.scaleFactor)
+                                    .coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                                runCatching { cam.cameraControl.setZoomRatio(next) }
+                                zoomedIn = next >= 1.5f
+                                return true
+                            }
+                        }
+                    )
+                    previewView.setOnTouchListener { view, event ->
+                        scaleDetector.onTouchEvent(event)
+                        if (event.action == MotionEvent.ACTION_UP && !scaleDetector.isInProgress) {
+                            val cam = boundCamera
+                            if (cam != null) {
+                                runCatching {
+                                    val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                                    val action = FocusMeteringAction.Builder(point).build()
+                                    cam.cameraControl.startFocusAndMetering(action)
+                                }
+                            }
+                            view.performClick()
+                        }
+                        true
+                    }
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener({
                         if (disposed.get()) return@addListener
@@ -238,7 +275,16 @@ fun QrScannerScreen(
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
+                            val resolutionSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        Size(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                    )
+                                )
+                                .build()
                             val analysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(resolutionSelector)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
                             analysisRef.value = analysis
@@ -394,12 +440,32 @@ fun QrScannerScreen(
                 )
             }
             Text(
-                text = "Scan a NATBeam invite QR or NB1/NB2 handshake QR",
+                text = "Tap to focus or pinch to zoom on a NATBeam QR",
                 color = Color.White.copy(alpha = 0.9f),
                 fontSize = 13.sp,
                 textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(14.dp))
+            if (hasPermission && boundCamera != null) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        val cam = boundCamera ?: return@OutlinedButton
+                        val state = cam.cameraInfo.zoomState.value ?: return@OutlinedButton
+                        val nextZoom = if (zoomedIn) 1.0f else 2.0f
+                        val clamped = nextZoom.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                        runCatching { cam.cameraControl.setZoomRatio(clamped) }
+                        zoomedIn = !zoomedIn
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.45f),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(if (zoomedIn) "1× Zoom" else "2× Zoom", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
             OutlinedButton(
                 onClick = {
                     galleryLauncher.launch(
@@ -566,6 +632,9 @@ class NatBeamViewModel(
         val id: String,
         val transport: TransportKind,
         var instanceId: String = "",
+        var trackerPeerId: String = "",
+        var offerId: String = "",
+        var isInitiator: Boolean = false,
         var pc: PeerConnection? = null,
         var dc: DataChannel? = null,
         var socket: Socket? = null,
@@ -581,6 +650,7 @@ class NatBeamViewModel(
         var isIpOnlyPaired: Boolean = false,
         var sessionKeyBytes: ByteArray? = null,
         val createdAt: Long = System.currentTimeMillis(),
+        var openedAt: Long = 0L,
         var name: String = "Remote device",
         var deviceType: String = "desktop",
         var os: String = "",
@@ -591,6 +661,13 @@ class NatBeamViewModel(
         var protocol: String? = null,
         var rttMs: Int? = null,
         var maxMsgSize: Int = 64 * 1024
+    )
+
+    private data class PendingOffer(
+        val pc: PeerConnection,
+        val dc: DataChannel,
+        val sessionId: String,
+        val createdAt: Long = System.currentTimeMillis()
     )
 
     private class ActiveSend(
@@ -670,7 +747,8 @@ class NatBeamViewModel(
 
     private val trackerSockets = ConcurrentHashMap<String, WebSocket>()
     private val trackerMap = ConcurrentHashMap<String, TrackerState>()
-    private val pendingOffers = ConcurrentHashMap<String, Pair<PeerConnection, DataChannel>>()
+    private val pendingOffers = ConcurrentHashMap<String, PendingOffer>()
+    private val answeredOfferIds = ConcurrentHashMap<String, Long>()
     private var pendingDirectOfferPc: PeerConnection? = null
 
     private val sessions = ConcurrentHashMap<String, PeerSession>()
@@ -1073,7 +1151,12 @@ class NatBeamViewModel(
             val pair = createRtcOfferEntry(offerId)
             if (pair != null) {
                 val (pc, dc, sdp) = pair
-                pendingOffers[offerId] = pc to dc
+                pendingOffers[offerId] = PendingOffer(
+                    pc = pc,
+                    dc = dc,
+                    sessionId = "rtc-\$offerId",
+                    createdAt = System.currentTimeMillis()
+                )
                 offers.add(offerId to sdp)
             }
         }
@@ -1084,12 +1167,10 @@ class NatBeamViewModel(
 
     private suspend fun createRtcOfferEntry(offerId: String): Triple<PeerConnection, DataChannel, String>? {
         val sessionId = "rtc-\$offerId"
-        var dcRef: DataChannel? = null
         val pc = rtcManager.createPeerConnection(
             turn = _uiState.value.settings.turn,
-            onDataChannel = { incomingDc ->
-                dcRef = incomingDc
-                bindDataChannel(sessionId, incomingDc)
+            onDataChannel = { _ ->
+                // Offerer already owns the locally created DataChannel.
             },
             onIceStateChanged = { state ->
                 if (state == PeerConnection.IceConnectionState.FAILED ||
@@ -1104,8 +1185,14 @@ class NatBeamViewModel(
             rtcManager.closePeerConnection(pc)
             return null
         }
-        dcRef = dc
-        val session = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc, dc = dc)
+        val session = PeerSession(
+            id = sessionId,
+            transport = TransportKind.WEBRTC,
+            offerId = offerId,
+            isInitiator = true,
+            pc = pc,
+            dc = dc
+        )
         sessions[sessionId] = session
         bindDataChannel(sessionId, dc)
 
@@ -1114,7 +1201,7 @@ class NatBeamViewModel(
             rtcManager.closePeerConnection(pc)
             return null
         }
-        return Triple(pc, dcRef ?: dc, sdp)
+        return Triple(pc, dc, sdp)
     }
 
     private fun handleTrackerMessage(socket: WebSocket, json: JSONObject) {
@@ -1125,6 +1212,11 @@ class NatBeamViewModel(
         val offerObj = json.optJSONObject("offer")
         val offerId = json.optString("offer_id", "")
         if (offerObj != null && offerId.isNotBlank() && remotePeerId.isNotBlank()) {
+            val alreadyApproved = sessions.values.any {
+                it.trackerPeerId == remotePeerId && it.verified && it.approved && it.openedAt > 0L
+            }
+            if (alreadyApproved) return
+            if (answeredOfferIds.putIfAbsent(offerId, System.currentTimeMillis()) != null) return
             val sdp = offerObj.optString("sdp", "")
             if (sdp.isNotBlank()) {
                 viewModelScope.launch {
@@ -1143,7 +1235,14 @@ class NatBeamViewModel(
                             }
                         }
                     ) ?: return@launch
-                    sessions[sessionId] = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc)
+                    sessions[sessionId] = PeerSession(
+                        id = sessionId,
+                        transport = TransportKind.WEBRTC,
+                        trackerPeerId = remotePeerId,
+                        offerId = offerId,
+                        isInitiator = false,
+                        pc = pc
+                    )
                     val answerSdp = rtcManager.createAnswerAndWaitIce(pc, sdp, 1500L)
                     if (answerSdp != null) {
                         socket.send(
@@ -1162,9 +1261,17 @@ class NatBeamViewModel(
         if (answerObj != null && offerId.isNotBlank()) {
             val answerSdp = answerObj.optString("sdp", "")
             val entry = pendingOffers.remove(offerId) ?: return
+            val alreadyApproved = sessions.values.any {
+                it.trackerPeerId == remotePeerId && it.verified && it.approved && it.openedAt > 0L
+            }
+            if (alreadyApproved) {
+                closeSession(entry.sessionId)
+                return
+            }
+            sessions[entry.sessionId]?.trackerPeerId = remotePeerId
             if (answerSdp.isNotBlank()) {
                 viewModelScope.launch {
-                    rtcManager.setRemoteAnswer(entry.first, answerSdp)
+                    rtcManager.setRemoteAnswer(entry.pc, answerSdp)
                 }
             }
         }
@@ -1175,9 +1282,14 @@ class NatBeamViewModel(
             dc = dc,
             onOpen = {
                 val session = sessions[sessionId] ?: return@attachDataChannelObserver
+                val now = System.currentTimeMillis()
+                session.openedAt = now
+                session.lastSeenAt = now
                 sendHello(session)
             },
             onClose = {
+                val current = sessions[sessionId]
+                if (current == null || current.dc !== dc) return@attachDataChannelObserver
                 handleSessionDisconnected(sessionId)
             },
             onText = { raw ->
@@ -1206,6 +1318,7 @@ class NatBeamViewModel(
                     id = sid,
                     transport = TransportKind.DIRECT_LAN,
                     socket = socket,
+                    openedAt = System.currentTimeMillis(),
                     candidateType = "host",
                     remoteIp = socket.inetAddress?.hostAddress,
                     remotePort = socket.port,
@@ -1270,6 +1383,7 @@ class NatBeamViewModel(
                     id = sid,
                     transport = TransportKind.HOTSPOT_WS,
                     wsClient = client,
+                    openedAt = System.currentTimeMillis(),
                     candidateType = "host",
                     remoteIp = client.socket.inetAddress?.hostAddress,
                     remotePort = client.socket.port,
@@ -1435,7 +1549,14 @@ class NatBeamViewModel(
                 _uiState.update { it.copy(directSignalStatus = "Failed to open DataChannel.") }
                 return@launch
             }
-            sessions[sessionId] = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc, dc = dc)
+            sessions[sessionId] = PeerSession(
+                id = sessionId,
+                transport = TransportKind.WEBRTC,
+                offerId = "manual",
+                isInitiator = true,
+                pc = pc,
+                dc = dc
+            )
             bindDataChannel(sessionId, dc)
             pendingDirectOfferPc = pc
 
@@ -1511,7 +1632,13 @@ class NatBeamViewModel(
                     _uiState.update { it.copy(directSignalStatus = "Failed to initialize WebRTC.") }
                     return@launch
                 }
-                sessions[sessionId] = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc)
+                sessions[sessionId] = PeerSession(
+                    id = sessionId,
+                    transport = TransportKind.WEBRTC,
+                    offerId = "manual",
+                    isInitiator = false,
+                    pc = pc
+                )
                 val answerSdp = rtcManager.createAnswerAndWaitIce(pc, sdp, 1500L)
                 if (answerSdp != null) {
                     val token = NatBeamProtocol.encodeDirectSignal(
@@ -1836,25 +1963,22 @@ class NatBeamViewModel(
         val dup = sessions.values.firstOrNull {
             it.id != incoming.id && it.instanceId.isNotEmpty() && it.instanceId == incoming.instanceId
         } ?: return true
-        val incomingDirect = incoming.transport != TransportKind.WEBRTC
-        val dupDirect = dup.transport != TransportKind.WEBRTC
-        return when {
-            dup.approved && !incoming.approved -> {
-                closeSession(incoming.id)
-                false
-            }
-            incoming.approved && !dup.approved -> {
-                closeSession(dup.id)
-                true
-            }
-            incomingDirect && !dupDirect -> {
-                closeSession(dup.id)
-                true
-            }
-            else -> {
-                closeSession(incoming.id)
-                false
-            }
+        val replaceExisting = NatBeamProtocol.shouldReplaceDuplicatePeer(
+            existingApproved = dup.approved,
+            existingIsDirect = dup.transport != TransportKind.WEBRTC,
+            existingInitiatorId = if (dup.isInitiator) instanceId else dup.instanceId,
+            existingOfferId = dup.offerId,
+            incomingApproved = incoming.approved,
+            incomingIsDirect = incoming.transport != TransportKind.WEBRTC,
+            incomingInitiatorId = if (incoming.isInitiator) instanceId else incoming.instanceId,
+            incomingOfferId = incoming.offerId
+        )
+        return if (replaceExisting) {
+            closeSession(dup.id)
+            true
+        } else {
+            closeSession(incoming.id)
+            false
         }
     }
 
@@ -2649,17 +2773,20 @@ class NatBeamViewModel(
 
     private fun closeSession(sessionId: String) {
         val session = sessions.remove(sessionId) ?: return
-        session.socket?.let {
-            socketToSessionId.remove(it)
-            lanTransport?.closeSocket(it)
-        }
-        session.wsClient?.let {
-            wsToSessionId.remove(it.id)
-            it.close()
-        }
-        session.dc?.let { runCatching { it.close() } }
-        session.pc?.let { rtcManager.closePeerConnection(it) }
         publishPeers()
+        // Close sockets and WebRTC handles off the native signaling callback thread to prevent deadlocks.
+        viewModelScope.launch(Dispatchers.IO) {
+            session.socket?.let {
+                socketToSessionId.remove(it)
+                lanTransport?.closeSocket(it)
+            }
+            session.wsClient?.let {
+                wsToSessionId.remove(it.id)
+                it.close()
+            }
+            session.dc?.let { runCatching { it.close() } }
+            session.pc?.let { rtcManager.closePeerConnection(it) }
+        }
     }
 
     private fun handleSessionDisconnected(sessionId: String) {
@@ -2674,10 +2801,11 @@ class NatBeamViewModel(
         trackerSockets.values.forEach { runCatching { it.close(1000, "room change") } }
         trackerSockets.clear()
         val sessionPcs = sessions.values.mapNotNull { it.pc }.toSet()
-        pendingOffers.values.forEach { (pc, _) ->
-            if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
+        pendingOffers.values.forEach { pending ->
+            if (pending.pc !in sessionPcs) rtcManager.closePeerConnection(pending.pc)
         }
         pendingOffers.clear()
+        answeredOfferIds.clear()
         pendingDirectOfferPc?.let { pc ->
             if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
         }
@@ -2698,10 +2826,24 @@ class NatBeamViewModel(
                 delay(8_000L)
                 if (sessionClosed) continue
                 val now = System.currentTimeMillis()
+                pendingOffers.entries.toList().forEach { (oid, pending) ->
+                    if (now - pending.createdAt > 90_000L) {
+                        pendingOffers.remove(oid)
+                        val s = sessions[pending.sessionId]
+                        if (s == null || s.openedAt == 0L) {
+                            closeSession(pending.sessionId)
+                        }
+                    }
+                }
+                answeredOfferIds.entries.toList().forEach { (oid, ts) ->
+                    if (now - ts > 90_000L) {
+                        answeredOfferIds.remove(oid)
+                    }
+                }
                 sessions.values.toList().forEach { s ->
                     if (s.verified && now - s.lastSeenAt > 22_000L) {
                         handleSessionDisconnected(s.id)
-                    } else if (!s.verified && now - s.createdAt > 12_000L) {
+                    } else if (!s.verified && s.openedAt > 0L && now - s.openedAt > 12_000L) {
                         closeSession(s.id)
                     } else if (s.verified) {
                         runCatching { sendControlBlocking(s, JSONObject().put("kind", "ping").put("ts", now)) }
@@ -4712,7 +4854,7 @@ private fun QrCodeDialog(
     onCopy: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val bitmap = remember(data.payload) { QrCodeGenerator.generate(data.payload, 560) }
+    val bitmap = remember(data.payload) { QrCodeGenerator.generate(data.payload, 640) }
     val wifiBitmap = remember(data.wifiQr) {
         if (data.wifiQr.isNotBlank()) QrCodeGenerator.generate(data.wifiQr, 360) else null
     }
@@ -4744,7 +4886,7 @@ private fun QrCodeDialog(
                         bitmap = bitmap.asImageBitmap(),
                         contentDescription = "Pairing QR code",
                         modifier = Modifier
-                            .size(210.dp)
+                            .size(256.dp)
                             .border(1.dp, NatBeamColors.LineBorder, RoundedCornerShape(12.dp))
                             .padding(6.dp)
                     )
@@ -5475,6 +5617,32 @@ class NatBeamProtocolTest {
         val invite = NatBeamProtocol.buildInviteUrl("https://lmehdi.netlify.app", "ABCD-2345", keyB64u, hostPub)
         val parsedInvite = NatBeamProtocol.parseInviteInput(invite)
         assertEquals(hostPub, parsedInvite?.hostPub)
+
+        // Deterministic duplicate-peer tie-breaker matches Web protocol exactly
+        assertTrue(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = false, existingIsDirect = false, existingInitiatorId = "ph-bbb", existingOfferId = "o2",
+                incomingApproved = false, incomingIsDirect = false, incomingInitiatorId = "pc-aaa", incomingOfferId = "o1"
+            )
+        )
+        assertFalse(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = false, existingIsDirect = false, existingInitiatorId = "pc-aaa", existingOfferId = "o1",
+                incomingApproved = false, incomingIsDirect = false, incomingInitiatorId = "ph-bbb", incomingOfferId = "o2"
+            )
+        )
+        assertFalse(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = true, existingIsDirect = false, existingInitiatorId = "ph-bbb", existingOfferId = "o9",
+                incomingApproved = false, incomingIsDirect = true, incomingInitiatorId = "pc-aaa", incomingOfferId = "o0"
+            )
+        )
+        assertTrue(
+            NatBeamProtocol.shouldReplaceDuplicatePeer(
+                existingApproved = false, existingIsDirect = false, existingInitiatorId = "pc-aaa", existingOfferId = "o9",
+                incomingApproved = false, incomingIsDirect = false, incomingInitiatorId = "pc-aaa", incomingOfferId = "o2"
+            )
+        )
     }
 }
 `,

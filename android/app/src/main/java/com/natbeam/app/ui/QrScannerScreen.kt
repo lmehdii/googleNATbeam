@@ -2,6 +2,9 @@ package com.natbeam.app.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.util.Size
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -9,8 +12,11 @@ import androidx.annotation.OptIn
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
@@ -80,6 +86,7 @@ fun QrScannerScreen(
         )
     }
     var torchOn by remember { mutableStateOf(false) }
+    var zoomedIn by remember { mutableStateOf(false) }
     var galleryMessage by remember { mutableStateOf("") }
     var boundCamera by remember { mutableStateOf<Camera?>(null) }
     val providerRef = remember { mutableStateOf<ProcessCameraProvider?>(null) }
@@ -181,6 +188,35 @@ fun QrScannerScreen(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     val previewView = PreviewView(ctx)
+                    val scaleDetector = ScaleGestureDetector(
+                        ctx,
+                        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                                val cam = boundCamera ?: return false
+                                val state = cam.cameraInfo.zoomState.value ?: return false
+                                val next = (state.zoomRatio * detector.scaleFactor)
+                                    .coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                                runCatching { cam.cameraControl.setZoomRatio(next) }
+                                zoomedIn = next >= 1.5f
+                                return true
+                            }
+                        }
+                    )
+                    previewView.setOnTouchListener { view, event ->
+                        scaleDetector.onTouchEvent(event)
+                        if (event.action == MotionEvent.ACTION_UP && !scaleDetector.isInProgress) {
+                            val cam = boundCamera
+                            if (cam != null) {
+                                runCatching {
+                                    val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                                    val action = FocusMeteringAction.Builder(point).build()
+                                    cam.cameraControl.startFocusAndMetering(action)
+                                }
+                            }
+                            view.performClick()
+                        }
+                        true
+                    }
                     val providerFuture = ProcessCameraProvider.getInstance(ctx)
                     providerFuture.addListener({
                         if (disposed.get()) return@addListener
@@ -191,7 +227,16 @@ fun QrScannerScreen(
                             val preview = Preview.Builder().build().also {
                                 it.surfaceProvider = previewView.surfaceProvider
                             }
+                            val resolutionSelector = ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        Size(1280, 720),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                                    )
+                                )
+                                .build()
                             val analysis = ImageAnalysis.Builder()
+                                .setResolutionSelector(resolutionSelector)
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .build()
                             analysisRef.value = analysis
@@ -347,12 +392,32 @@ fun QrScannerScreen(
                 )
             }
             Text(
-                text = "Scan a NATBeam invite QR or NB1/NB2 handshake QR",
+                text = "Tap to focus or pinch to zoom on a NATBeam QR",
                 color = Color.White.copy(alpha = 0.9f),
                 fontSize = 13.sp,
                 textAlign = TextAlign.Center
             )
-            Spacer(Modifier.height(14.dp))
+            if (hasPermission && boundCamera != null) {
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        val cam = boundCamera ?: return@OutlinedButton
+                        val state = cam.cameraInfo.zoomState.value ?: return@OutlinedButton
+                        val nextZoom = if (zoomedIn) 1.0f else 2.0f
+                        val clamped = nextZoom.coerceIn(state.minZoomRatio, state.maxZoomRatio)
+                        runCatching { cam.cameraControl.setZoomRatio(clamped) }
+                        zoomedIn = !zoomedIn
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        containerColor = Color.Black.copy(alpha = 0.45f),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(if (zoomedIn) "1× Zoom" else "2× Zoom", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
             OutlinedButton(
                 onClick = {
                     galleryLauncher.launch(

@@ -18,6 +18,7 @@ import {
   formatBytes,
   formatEta,
   formatSpeed,
+  generateOfferId,
   generatePeerId,
   generateRoomCode,
   generateUuid,
@@ -28,8 +29,8 @@ import {
   packBinaryChunk,
   resolveHostTieBreaker,
   sanitizeFileName,
+  shouldReplaceDuplicatePeer,
   sortTrackersByStatusAndLatency,
-  toLatin1BinaryString,
   unpackBinaryChunk,
 } from './protocol';
 import {
@@ -73,7 +74,8 @@ import type {
 
 const HEARTBEAT_INTERVAL_MS = 8000;
 const PEER_IDLE_TIMEOUT_MS = 22000;
-const UNVERIFIED_TIMEOUT_MS = 10000;
+const UNVERIFIED_TIMEOUT_MS = 12000;
+const PENDING_OFFER_TTL_MS = 90000;
 const TRACKER_RECONNECT_INTERVAL_MS = 20000;
 const TRACKER_REANNOUNCE_INTERVAL_MS = 45000;
 
@@ -103,6 +105,9 @@ interface ActiveSendRecord {
 
 interface PeerConnectionRecord extends PeerInfo {
   instanceId: string;
+  trackerPeerId: string;
+  offerId: string;
+  isInitiator: boolean;
   pc: RTCPeerConnection;
   dc: RTCDataChannel;
   connectedAt: number;
@@ -200,10 +205,12 @@ export class NatBeamEngine {
   private directSignalStatus = '';
 
   private swarmGen = 0;
+  private dcSeq = 0;
   private currentInfoHash = '';
   private trackerSockets = new Map<string, WebSocket>();
   private trackerOpenedAt = new Map<string, number>();
-  private pendingOffers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel }>();
+  private pendingOffers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel; offerId: string; createdAt: number }>();
+  private answeredOfferIds = new Map<string, number>();
   private peers = new Map<string, PeerConnectionRecord>();
   private trackerUrls: string[] = [];
   private trackerStatuses = new Map<string, TrackerStatus>();
@@ -541,9 +548,24 @@ export class NatBeamEngine {
       }
       if (!msg || msg.peer_id === this.myPeerId) return;
       try {
-        if (msg.offer && msg.offer_id && msg.peer_id && !this.peers.has(msg.peer_id)) {
+        if (msg.offer && msg.offer_id && msg.peer_id) {
+          const alreadyApproved = Array.from(this.peers.values()).some(
+            (p) =>
+              p.trackerPeerId === msg.peer_id &&
+              p.verified &&
+              p.admission === 'approved' &&
+              p.dc.readyState === 'open',
+          );
+          if (alreadyApproved || this.answeredOfferIds.has(msg.offer_id)) return;
+          this.answeredOfferIds.set(msg.offer_id, Date.now());
+          const sessionId = `rtc-ans-${msg.offer_id}-${++this.dcSeq}`;
           const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
-          pc.ondatachannel = (ev) => this.bindDataChannel(msg.peer_id!, pc, ev.channel);
+          const meta = {
+            isInitiator: false,
+            offerId: msg.offer_id,
+            trackerPeerId: msg.peer_id,
+          };
+          pc.ondatachannel = (ev) => this.bindDataChannel(sessionId, pc, ev.channel, meta);
           await pc.setRemoteDescription(msg.offer);
           await pc.setLocalDescription(await pc.createAnswer());
           await waitIceComplete(pc, 1500);
@@ -559,12 +581,39 @@ export class NatBeamEngine {
                 answer: { type: 'answer', sdp: pc.localDescription.sdp },
               }),
             );
+          } else {
+            try {
+              pc.close();
+            } catch {
+              // ignore
+            }
           }
         } else if (msg.answer && msg.offer_id && msg.peer_id) {
           const pending = this.pendingOffers.get(msg.offer_id);
           if (!pending) return;
           this.pendingOffers.delete(msg.offer_id);
-          this.bindDataChannel(msg.peer_id, pending.pc, pending.dc);
+          const alreadyApproved = Array.from(this.peers.values()).some(
+            (p) =>
+              p.trackerPeerId === msg.peer_id &&
+              p.verified &&
+              p.admission === 'approved' &&
+              p.dc.readyState === 'open',
+          );
+          if (alreadyApproved) {
+            try {
+              pending.dc.close();
+              pending.pc.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          const sessionId = `rtc-off-${pending.offerId}-${++this.dcSeq}`;
+          this.bindDataChannel(sessionId, pending.pc, pending.dc, {
+            isInitiator: true,
+            offerId: pending.offerId,
+            trackerPeerId: msg.peer_id,
+          });
           await pending.pc.setRemoteDescription(msg.answer);
         }
       } catch {
@@ -579,10 +628,10 @@ export class NatBeamEngine {
       const rtcConfig = buildRtcConfig(this.settings.turn);
       const offers: Array<{ offer_id: string; offer: RTCSessionDescriptionInit }> = [];
       for (let i = 0; i < 2; i++) {
-        const oid = toLatin1BinaryString(getRandomBytes(20));
+        const oid = generateOfferId();
         const pc = new RTCPeerConnection(rtcConfig);
         const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
-        this.pendingOffers.set(oid, { pc, dc });
+        this.pendingOffers.set(oid, { pc, dc, offerId: oid, createdAt: Date.now() });
         await pc.setLocalDescription(await pc.createOffer());
         await waitIceComplete(pc, 1500);
         if (pc.localDescription) {
@@ -616,14 +665,31 @@ export class NatBeamEngine {
     const now = Date.now();
     for (const url of this.trackerUrls) {
       const ws = this.trackerSockets.get(url);
-      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+      const openedAt = this.trackerOpenedAt.get(url) ?? 0;
+      const stuckConnecting =
+        ws && ws.readyState === WebSocket.CONNECTING && openedAt > 0 && now - openedAt > 12000;
+      if (stuckConnecting && ws) {
+        try {
+          ws.onclose = null;
+          ws.close();
+        } catch {
+          // ignore
+        }
+        this.trackerSockets.delete(url);
+      }
+      const currentWs = this.trackerSockets.get(url);
+      if (
+        !currentWs ||
+        currentWs.readyState === WebSocket.CLOSED ||
+        currentWs.readyState === WebSocket.CLOSING
+      ) {
         this.openTracker(url, this.swarmGen, this.currentInfoHash);
       } else if (
         forceReannounce &&
-        ws.readyState === WebSocket.OPEN &&
+        currentWs.readyState === WebSocket.OPEN &&
         now - this.lastAnnounceAt > TRACKER_REANNOUNCE_INTERVAL_MS / 2
       ) {
-        void this.announceOnSocket(ws, this.currentInfoHash);
+        void this.announceOnSocket(currentWs, this.currentInfoHash);
       }
     }
     if (forceReannounce || now - this.lastAnnounceAt >= TRACKER_REANNOUNCE_INTERVAL_MS) {
@@ -642,6 +708,22 @@ export class NatBeamEngine {
     if (this.heartbeatTimer || this.trackerHealthTimer) return;
     this.heartbeatTimer = setInterval(() => {
       const now = Date.now();
+      for (const [oid, pending] of Array.from(this.pendingOffers.entries())) {
+        if (now - pending.createdAt > PENDING_OFFER_TTL_MS) {
+          this.pendingOffers.delete(oid);
+          try {
+            pending.dc.close();
+            pending.pc.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      for (const [oid, ts] of Array.from(this.answeredOfferIds.entries())) {
+        if (now - ts > PENDING_OFFER_TTL_MS) {
+          this.answeredOfferIds.delete(oid);
+        }
+      }
       for (const [id, peer] of Array.from(this.peers.entries())) {
         if (peer.dc.readyState !== 'open') {
           this.removePeer(id);
@@ -705,6 +787,12 @@ export class NatBeamEngine {
   public retryTrackers(): void {
     if (this.sessionClosed) return;
     this.lastAnnounceAt = 0;
+    if (this.currentInfoHash && this.aesKey) {
+      this.trackerUrls = mergeTrackers(this.settings.customTrackers, this.feedUrls);
+      this.reconnectDeadTrackers(true);
+      this.emit();
+      return;
+    }
     void this.startSwarm(this.room, this.keyRaw, this.isHost, this.pinnedHostPub || null);
   }
 
@@ -1211,7 +1299,11 @@ export class NatBeamEngine {
       const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
       this.manualPc = pc;
       const dc = pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
-      this.bindDataChannel(`manual-${generateUuid().slice(0, 8)}`, pc, dc);
+      this.bindDataChannel(`manual-${generateUuid().slice(0, 8)}`, pc, dc, {
+        isInitiator: true,
+        offerId: 'manual',
+        trackerPeerId: '',
+      });
       await pc.setLocalDescription(await pc.createOffer());
       await waitIceComplete(pc, 1500);
       if (!pc.localDescription?.sdp) throw new Error('Empty SDP offer');
@@ -1259,7 +1351,11 @@ export class NatBeamEngine {
         const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
         this.manualPc = pc;
         pc.ondatachannel = (ev) =>
-          this.bindDataChannel(`manual-${generateUuid().slice(0, 8)}`, pc, ev.channel);
+          this.bindDataChannel(`manual-${generateUuid().slice(0, 8)}`, pc, ev.channel, {
+            isInitiator: false,
+            offerId: 'manual',
+            trackerPeerId: '',
+          });
         await pc.setRemoteDescription({ type: 'offer', sdp: parsed.sdp });
         await pc.setLocalDescription(await pc.createAnswer());
         await waitIceComplete(pc, 1500);
@@ -1337,20 +1433,41 @@ export class NatBeamEngine {
     if (!instanceId) return;
     const incoming = this.peers.get(keepId);
     if (!incoming) return;
+    const incomingCandidate = {
+      approved: incoming.admission === 'approved',
+      isDirect: incoming.transport !== 'webrtc',
+      initiatorId: incoming.isInitiator ? this.myInstanceId : incoming.instanceId,
+      offerId: incoming.offerId,
+    };
     for (const [otherId, other] of Array.from(this.peers.entries())) {
       if (otherId === keepId) continue;
       if (other.instanceId === instanceId) {
-        // Prefer keeping an already approved connection over a fresh duplicate.
-        if (other.admission === 'approved' && incoming.admission !== 'approved') {
+        const existingCandidate = {
+          approved: other.admission === 'approved',
+          isDirect: other.transport !== 'webrtc',
+          initiatorId: other.isInitiator ? this.myInstanceId : other.instanceId,
+          offerId: other.offerId,
+        };
+        if (shouldReplaceDuplicatePeer(existingCandidate, incomingCandidate)) {
+          this.removePeer(otherId);
+        } else {
           this.removePeer(keepId);
           return;
         }
-        this.removePeer(otherId);
       }
     }
   }
 
-  private bindDataChannel(remoteId: string, pc: RTCPeerConnection, dc: RTCDataChannel): void {
+  private bindDataChannel(
+    sessionId: string,
+    pc: RTCPeerConnection,
+    dc: RTCDataChannel,
+    meta: { isInitiator: boolean; offerId: string; trackerPeerId: string } = {
+      isInitiator: false,
+      offerId: '',
+      trackerPeerId: '',
+    },
+  ): void {
     dc.binaryType = 'arraybuffer';
     try {
       dc.bufferedAmountLowThreshold = BUFFER_LOW_THRESHOLD_BYTES;
@@ -1360,9 +1477,11 @@ export class NatBeamEngine {
 
     let iceRestarted = false;
     pc.oniceconnectionstatechange = () => {
+      const cur = this.peers.get(sessionId);
+      if (cur && cur.dc !== dc) return;
       const state = pc.iceConnectionState;
       if (state === 'closed' || state === 'failed') {
-        this.removePeer(remoteId);
+        this.removePeer(sessionId);
         return;
       }
       if (state === 'disconnected' && !iceRestarted && pc.restartIce) {
@@ -1375,21 +1494,35 @@ export class NatBeamEngine {
       }
       if (state === 'connected' || state === 'completed') {
         iceRestarted = false;
-        void this.refreshPeerStats(remoteId);
+        void this.refreshPeerStats(sessionId);
       }
     };
 
     pc.onconnectionstatechange = () => {
+      const cur = this.peers.get(sessionId);
+      if (cur && cur.dc !== dc) return;
       if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
-        this.removePeer(remoteId);
+        this.removePeer(sessionId);
       }
     };
 
     dc.onopen = async () => {
+      if (this.sessionClosed || dc.readyState !== 'open') {
+        try {
+          dc.close();
+          pc.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
       const now = Date.now();
-      this.peers.set(remoteId, {
-        id: remoteId,
+      this.peers.set(sessionId, {
+        id: sessionId,
         instanceId: '',
+        trackerPeerId: meta.trackerPeerId,
+        offerId: meta.offerId,
+        isInitiator: meta.isInitiator,
         pc,
         dc,
         name: 'Remote device',
@@ -1427,14 +1560,15 @@ export class NatBeamEngine {
     };
 
     dc.onclose = () => {
-      this.removePeer(remoteId);
+      if (this.peers.get(sessionId)?.dc !== dc) return;
+      this.removePeer(sessionId);
     };
 
     const earlyChunks = new Map<string, Uint8Array[]>();
     let pendingCtrl = 0;
 
     const processChunk = async (rawBytes: Uint8Array) => {
-      const peer = this.peers.get(remoteId);
+      const peer = this.peers.get(sessionId);
       if (!peer || !canProcessBinaryChunk(peer.admission, peer.verified) || !this.aesKey) return;
       peer.lastSeenAt = Date.now();
       let unpacked;
@@ -1528,7 +1662,7 @@ export class NatBeamEngine {
     };
 
     dc.onmessage = async (event) => {
-      const peer = this.peers.get(remoteId);
+      const peer = this.peers.get(sessionId);
       const isBinary =
         event.data instanceof ArrayBuffer ||
         ArrayBuffer.isView(event.data) ||
@@ -1591,7 +1725,7 @@ export class NatBeamEngine {
         }
 
         if (msg.kind === 'bye') {
-          this.removePeer(remoteId);
+          this.removePeer(sessionId);
           return;
         }
 
@@ -1599,7 +1733,7 @@ export class NatBeamEngine {
           const remotePub = String(msg.pub || '').trim();
           const remoteInstanceId = String(msg.instanceId || '').trim();
           if (!remotePub || !remoteInstanceId) {
-            this.removePeer(remoteId);
+            this.removePeer(sessionId);
             return;
           }
           peer.name = String(msg.name || 'Remote device').slice(0, 40);
@@ -1621,8 +1755,8 @@ export class NatBeamEngine {
           }
 
           // Deduplicate strictly by verified instanceId.
-          this.deduplicateByInstanceId(remoteId, remoteInstanceId);
-          if (!this.peers.has(remoteId)) return;
+          this.deduplicateByInstanceId(sessionId, remoteInstanceId);
+          if (!this.peers.has(sessionId)) return;
 
           // Only tie-break when both claim host (never promote guest-guest!).
           const iAmHost = resolveHostTieBreaker(
@@ -1642,7 +1776,7 @@ export class NatBeamEngine {
           // If neither side is host (guest-to-guest discovery in a 3+ peer room), drop silently
           // so guests only maintain a direct P2P channel with the authenticated Host.
           if (!this.isHost && !peer.remoteIsHost) {
-            this.removePeer(remoteId);
+            this.removePeer(sessionId);
             return;
           }
 
@@ -1654,7 +1788,7 @@ export class NatBeamEngine {
               title: 'Host identity mismatch',
               message: 'A peer claimed to be Host with a different cryptographic key than your invite link.',
             };
-            this.removePeer(remoteId);
+            this.removePeer(sessionId);
             return;
           }
 
@@ -1662,7 +1796,7 @@ export class NatBeamEngine {
           this.emit();
 
           if (this.isHost && this.settings.autoAccept && peer.admission === 'pending') {
-            this.acceptPeer(remoteId);
+            this.acceptPeer(sessionId);
           }
           return;
         }
@@ -1728,13 +1862,13 @@ export class NatBeamEngine {
             peer.admission = 'approved';
             this.blockedReason = '';
             this.emit();
-            void this.refreshPeerStats(remoteId);
-            setTimeout(() => void this.refreshPeerStats(remoteId), 1000);
+            void this.refreshPeerStats(sessionId);
+            setTimeout(() => void this.refreshPeerStats(sessionId), 1000);
             return;
           }
 
           const reason: BlockedReason = msg.kind === 'host:kicked' ? 'kicked' : 'declined';
-          this.cancelTransfersForPeer(remoteId);
+          this.cancelTransfersForPeer(sessionId);
           this.stopConnections();
           this.blockedReason = reason;
           this.emit();
@@ -1771,7 +1905,7 @@ export class NatBeamEngine {
           const total = rawTotal > 0 ? rawTotal : size > 0 ? Math.ceil(size / fallbackChunk) : 0;
           const name = sanitizeFileName(msg.name || 'file.bin');
           this.incoming.set(msg.id, {
-            peerId: remoteId,
+            peerId: sessionId,
             name,
             size,
             mime: msg.mime || 'application/octet-stream',
@@ -2033,6 +2167,7 @@ export class NatBeamEngine {
       this.manualPc = null;
     }
     this.pendingOffers.clear();
+    this.answeredOfferIds.clear();
     this.peers.clear();
   }
 

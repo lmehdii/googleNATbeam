@@ -75,6 +75,9 @@ class NatBeamViewModel(
         val id: String,
         val transport: TransportKind,
         var instanceId: String = "",
+        var trackerPeerId: String = "",
+        var offerId: String = "",
+        var isInitiator: Boolean = false,
         var pc: PeerConnection? = null,
         var dc: DataChannel? = null,
         var socket: Socket? = null,
@@ -90,6 +93,7 @@ class NatBeamViewModel(
         var isIpOnlyPaired: Boolean = false,
         var sessionKeyBytes: ByteArray? = null,
         val createdAt: Long = System.currentTimeMillis(),
+        var openedAt: Long = 0L,
         var name: String = "Remote device",
         var deviceType: String = "desktop",
         var os: String = "",
@@ -100,6 +104,13 @@ class NatBeamViewModel(
         var protocol: String? = null,
         var rttMs: Int? = null,
         var maxMsgSize: Int = 64 * 1024
+    )
+
+    private data class PendingOffer(
+        val pc: PeerConnection,
+        val dc: DataChannel,
+        val sessionId: String,
+        val createdAt: Long = System.currentTimeMillis()
     )
 
     private class ActiveSend(
@@ -179,7 +190,8 @@ class NatBeamViewModel(
 
     private val trackerSockets = ConcurrentHashMap<String, WebSocket>()
     private val trackerMap = ConcurrentHashMap<String, TrackerState>()
-    private val pendingOffers = ConcurrentHashMap<String, Pair<PeerConnection, DataChannel>>()
+    private val pendingOffers = ConcurrentHashMap<String, PendingOffer>()
+    private val answeredOfferIds = ConcurrentHashMap<String, Long>()
     private var pendingDirectOfferPc: PeerConnection? = null
 
     private val sessions = ConcurrentHashMap<String, PeerSession>()
@@ -582,7 +594,12 @@ class NatBeamViewModel(
             val pair = createRtcOfferEntry(offerId)
             if (pair != null) {
                 val (pc, dc, sdp) = pair
-                pendingOffers[offerId] = pc to dc
+                pendingOffers[offerId] = PendingOffer(
+                    pc = pc,
+                    dc = dc,
+                    sessionId = "rtc-$offerId",
+                    createdAt = System.currentTimeMillis()
+                )
                 offers.add(offerId to sdp)
             }
         }
@@ -593,12 +610,10 @@ class NatBeamViewModel(
 
     private suspend fun createRtcOfferEntry(offerId: String): Triple<PeerConnection, DataChannel, String>? {
         val sessionId = "rtc-$offerId"
-        var dcRef: DataChannel? = null
         val pc = rtcManager.createPeerConnection(
             turn = _uiState.value.settings.turn,
-            onDataChannel = { incomingDc ->
-                dcRef = incomingDc
-                bindDataChannel(sessionId, incomingDc)
+            onDataChannel = { _ ->
+                // Offerer already owns the locally created DataChannel.
             },
             onIceStateChanged = { state ->
                 if (state == PeerConnection.IceConnectionState.FAILED ||
@@ -613,8 +628,14 @@ class NatBeamViewModel(
             rtcManager.closePeerConnection(pc)
             return null
         }
-        dcRef = dc
-        val session = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc, dc = dc)
+        val session = PeerSession(
+            id = sessionId,
+            transport = TransportKind.WEBRTC,
+            offerId = offerId,
+            isInitiator = true,
+            pc = pc,
+            dc = dc
+        )
         sessions[sessionId] = session
         bindDataChannel(sessionId, dc)
 
@@ -623,7 +644,7 @@ class NatBeamViewModel(
             rtcManager.closePeerConnection(pc)
             return null
         }
-        return Triple(pc, dcRef ?: dc, sdp)
+        return Triple(pc, dc, sdp)
     }
 
     private fun handleTrackerMessage(socket: WebSocket, json: JSONObject) {
@@ -634,6 +655,11 @@ class NatBeamViewModel(
         val offerObj = json.optJSONObject("offer")
         val offerId = json.optString("offer_id", "")
         if (offerObj != null && offerId.isNotBlank() && remotePeerId.isNotBlank()) {
+            val alreadyApproved = sessions.values.any {
+                it.trackerPeerId == remotePeerId && it.verified && it.approved && it.openedAt > 0L
+            }
+            if (alreadyApproved) return
+            if (answeredOfferIds.putIfAbsent(offerId, System.currentTimeMillis()) != null) return
             val sdp = offerObj.optString("sdp", "")
             if (sdp.isNotBlank()) {
                 viewModelScope.launch {
@@ -652,7 +678,14 @@ class NatBeamViewModel(
                             }
                         }
                     ) ?: return@launch
-                    sessions[sessionId] = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc)
+                    sessions[sessionId] = PeerSession(
+                        id = sessionId,
+                        transport = TransportKind.WEBRTC,
+                        trackerPeerId = remotePeerId,
+                        offerId = offerId,
+                        isInitiator = false,
+                        pc = pc
+                    )
                     val answerSdp = rtcManager.createAnswerAndWaitIce(pc, sdp, 1500L)
                     if (answerSdp != null) {
                         socket.send(
@@ -671,9 +704,17 @@ class NatBeamViewModel(
         if (answerObj != null && offerId.isNotBlank()) {
             val answerSdp = answerObj.optString("sdp", "")
             val entry = pendingOffers.remove(offerId) ?: return
+            val alreadyApproved = sessions.values.any {
+                it.trackerPeerId == remotePeerId && it.verified && it.approved && it.openedAt > 0L
+            }
+            if (alreadyApproved) {
+                closeSession(entry.sessionId)
+                return
+            }
+            sessions[entry.sessionId]?.trackerPeerId = remotePeerId
             if (answerSdp.isNotBlank()) {
                 viewModelScope.launch {
-                    rtcManager.setRemoteAnswer(entry.first, answerSdp)
+                    rtcManager.setRemoteAnswer(entry.pc, answerSdp)
                 }
             }
         }
@@ -684,9 +725,14 @@ class NatBeamViewModel(
             dc = dc,
             onOpen = {
                 val session = sessions[sessionId] ?: return@attachDataChannelObserver
+                val now = System.currentTimeMillis()
+                session.openedAt = now
+                session.lastSeenAt = now
                 sendHello(session)
             },
             onClose = {
+                val current = sessions[sessionId]
+                if (current == null || current.dc !== dc) return@attachDataChannelObserver
                 handleSessionDisconnected(sessionId)
             },
             onText = { raw ->
@@ -715,6 +761,7 @@ class NatBeamViewModel(
                     id = sid,
                     transport = TransportKind.DIRECT_LAN,
                     socket = socket,
+                    openedAt = System.currentTimeMillis(),
                     candidateType = "host",
                     remoteIp = socket.inetAddress?.hostAddress,
                     remotePort = socket.port,
@@ -779,6 +826,7 @@ class NatBeamViewModel(
                     id = sid,
                     transport = TransportKind.HOTSPOT_WS,
                     wsClient = client,
+                    openedAt = System.currentTimeMillis(),
                     candidateType = "host",
                     remoteIp = client.socket.inetAddress?.hostAddress,
                     remotePort = client.socket.port,
@@ -944,7 +992,14 @@ class NatBeamViewModel(
                 _uiState.update { it.copy(directSignalStatus = "Failed to open DataChannel.") }
                 return@launch
             }
-            sessions[sessionId] = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc, dc = dc)
+            sessions[sessionId] = PeerSession(
+                id = sessionId,
+                transport = TransportKind.WEBRTC,
+                offerId = "manual",
+                isInitiator = true,
+                pc = pc,
+                dc = dc
+            )
             bindDataChannel(sessionId, dc)
             pendingDirectOfferPc = pc
 
@@ -1020,7 +1075,13 @@ class NatBeamViewModel(
                     _uiState.update { it.copy(directSignalStatus = "Failed to initialize WebRTC.") }
                     return@launch
                 }
-                sessions[sessionId] = PeerSession(id = sessionId, transport = TransportKind.WEBRTC, pc = pc)
+                sessions[sessionId] = PeerSession(
+                    id = sessionId,
+                    transport = TransportKind.WEBRTC,
+                    offerId = "manual",
+                    isInitiator = false,
+                    pc = pc
+                )
                 val answerSdp = rtcManager.createAnswerAndWaitIce(pc, sdp, 1500L)
                 if (answerSdp != null) {
                     val token = NatBeamProtocol.encodeDirectSignal(
@@ -1345,25 +1406,22 @@ class NatBeamViewModel(
         val dup = sessions.values.firstOrNull {
             it.id != incoming.id && it.instanceId.isNotEmpty() && it.instanceId == incoming.instanceId
         } ?: return true
-        val incomingDirect = incoming.transport != TransportKind.WEBRTC
-        val dupDirect = dup.transport != TransportKind.WEBRTC
-        return when {
-            dup.approved && !incoming.approved -> {
-                closeSession(incoming.id)
-                false
-            }
-            incoming.approved && !dup.approved -> {
-                closeSession(dup.id)
-                true
-            }
-            incomingDirect && !dupDirect -> {
-                closeSession(dup.id)
-                true
-            }
-            else -> {
-                closeSession(incoming.id)
-                false
-            }
+        val replaceExisting = NatBeamProtocol.shouldReplaceDuplicatePeer(
+            existingApproved = dup.approved,
+            existingIsDirect = dup.transport != TransportKind.WEBRTC,
+            existingInitiatorId = if (dup.isInitiator) instanceId else dup.instanceId,
+            existingOfferId = dup.offerId,
+            incomingApproved = incoming.approved,
+            incomingIsDirect = incoming.transport != TransportKind.WEBRTC,
+            incomingInitiatorId = if (incoming.isInitiator) instanceId else incoming.instanceId,
+            incomingOfferId = incoming.offerId
+        )
+        return if (replaceExisting) {
+            closeSession(dup.id)
+            true
+        } else {
+            closeSession(incoming.id)
+            false
         }
     }
 
@@ -2158,17 +2216,20 @@ class NatBeamViewModel(
 
     private fun closeSession(sessionId: String) {
         val session = sessions.remove(sessionId) ?: return
-        session.socket?.let {
-            socketToSessionId.remove(it)
-            lanTransport?.closeSocket(it)
-        }
-        session.wsClient?.let {
-            wsToSessionId.remove(it.id)
-            it.close()
-        }
-        session.dc?.let { runCatching { it.close() } }
-        session.pc?.let { rtcManager.closePeerConnection(it) }
         publishPeers()
+        // Close sockets and WebRTC handles off the native signaling callback thread to prevent deadlocks.
+        viewModelScope.launch(Dispatchers.IO) {
+            session.socket?.let {
+                socketToSessionId.remove(it)
+                lanTransport?.closeSocket(it)
+            }
+            session.wsClient?.let {
+                wsToSessionId.remove(it.id)
+                it.close()
+            }
+            session.dc?.let { runCatching { it.close() } }
+            session.pc?.let { rtcManager.closePeerConnection(it) }
+        }
     }
 
     private fun handleSessionDisconnected(sessionId: String) {
@@ -2183,10 +2244,11 @@ class NatBeamViewModel(
         trackerSockets.values.forEach { runCatching { it.close(1000, "room change") } }
         trackerSockets.clear()
         val sessionPcs = sessions.values.mapNotNull { it.pc }.toSet()
-        pendingOffers.values.forEach { (pc, _) ->
-            if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
+        pendingOffers.values.forEach { pending ->
+            if (pending.pc !in sessionPcs) rtcManager.closePeerConnection(pending.pc)
         }
         pendingOffers.clear()
+        answeredOfferIds.clear()
         pendingDirectOfferPc?.let { pc ->
             if (pc !in sessionPcs) rtcManager.closePeerConnection(pc)
         }
@@ -2207,10 +2269,24 @@ class NatBeamViewModel(
                 delay(8_000L)
                 if (sessionClosed) continue
                 val now = System.currentTimeMillis()
+                pendingOffers.entries.toList().forEach { (oid, pending) ->
+                    if (now - pending.createdAt > 90_000L) {
+                        pendingOffers.remove(oid)
+                        val s = sessions[pending.sessionId]
+                        if (s == null || s.openedAt == 0L) {
+                            closeSession(pending.sessionId)
+                        }
+                    }
+                }
+                answeredOfferIds.entries.toList().forEach { (oid, ts) ->
+                    if (now - ts > 90_000L) {
+                        answeredOfferIds.remove(oid)
+                    }
+                }
                 sessions.values.toList().forEach { s ->
                     if (s.verified && now - s.lastSeenAt > 22_000L) {
                         handleSessionDisconnected(s.id)
-                    } else if (!s.verified && now - s.createdAt > 12_000L) {
+                    } else if (!s.verified && s.openedAt > 0L && now - s.openedAt > 12_000L) {
                         closeSession(s.id)
                     } else if (s.verified) {
                         runCatching { sendControlBlocking(s, JSONObject().put("kind", "ping").put("ts", now)) }

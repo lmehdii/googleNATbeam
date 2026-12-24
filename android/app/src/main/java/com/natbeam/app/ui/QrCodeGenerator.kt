@@ -8,12 +8,13 @@ import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 object QrCodeGenerator {
-    fun generate(content: String, sizePx: Int = 560): Bitmap? {
+    fun generate(content: String, sizePx: Int = 640): Bitmap? {
         if (content.isBlank()) return null
         return runCatching {
+            val ecLevel = if (content.length > 110) ErrorCorrectionLevel.L else ErrorCorrectionLevel.M
             val hints = mapOf(
-                EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
-                EncodeHintType.MARGIN to 2,
+                EncodeHintType.ERROR_CORRECTION to ecLevel,
+                EncodeHintType.MARGIN to 3,
                 EncodeHintType.CHARACTER_SET to "UTF-8"
             )
             val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)

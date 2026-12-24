@@ -117,6 +117,15 @@ export function generatePeerId(randomSource?: Uint8Array): string {
   return out;
 }
 
+export function generateOfferId(randomSource?: Uint8Array): string {
+  const bytes = randomSource ?? getRandomBytes(20);
+  let out = '';
+  for (let i = 0; i < 20; i++) {
+    out += PEER_ID_CHARS[bytes[i] % PEER_ID_CHARS.length];
+  }
+  return out;
+}
+
 export function normalizeWebBaseUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return DEFAULT_WEB_BASE_URL;
@@ -508,6 +517,40 @@ export function resolveHostTieBreaker(
     return false;
   }
   return self.isHost;
+}
+
+export interface DuplicatePeerCandidate {
+  approved: boolean;
+  isDirect: boolean;
+  initiatorId: string;
+  offerId: string;
+}
+
+/**
+ * Pure deterministic duplicate-channel tie-breaker shared byte-for-byte with Android.
+ * Returns true when `incoming` should replace `existing` (keep incoming, close existing):
+ *   1. approved always beats pending
+ *   2. direct LAN / Hotspot always beats WebRTC
+ *   3. lexicographically smaller initiatorId (UTF-16) wins
+ *   4. lexicographically smaller offerId (UTF-16) wins
+ */
+export function shouldReplaceDuplicatePeer(
+  existing: DuplicatePeerCandidate,
+  incoming: DuplicatePeerCandidate,
+): boolean {
+  if (incoming.approved !== existing.approved) {
+    return incoming.approved;
+  }
+  if (incoming.isDirect !== existing.isDirect) {
+    return incoming.isDirect;
+  }
+  if (incoming.initiatorId !== existing.initiatorId) {
+    return incoming.initiatorId < existing.initiatorId;
+  }
+  if (incoming.offerId !== existing.offerId) {
+    return incoming.offerId < existing.offerId;
+  }
+  return false;
 }
 
 export function isHostControlKind(kind: string): boolean {
