@@ -84,3 +84,12 @@ test('v3 HKDF matches the cross-platform fixed protocol vector', async () => {
   assert.equal(new TextDecoder().decode(plaintext), 'vector');
   assert.equal(keys.transcriptHashB64u, 'yNcnPNfjlEEfTnoFLNHh4YaWfN09Y2J6nbaXh_cdZUA');
 });
+
+
+test('v3 refuses to pair endpoints that present the same identity key', async () => {
+  const ecdh = await generateEcdhKeypair();
+  await assert.rejects(() => derivePairSessionKeysV3(
+    ROOM, new Uint8Array(32), 'same-identity', 'same-identity',
+    ecdh.pubB64u, ecdh.pubB64u, 'nonce-a', 'nonce-b',
+  ), /same identity key/i);
+});

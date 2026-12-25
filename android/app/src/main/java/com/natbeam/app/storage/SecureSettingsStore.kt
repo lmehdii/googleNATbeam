@@ -102,8 +102,10 @@ class SecureSettingsStore(context: Context) {
         if (stored.startsWith(SECRET_PREFIX)) return unprotectSecret(stored, purpose).orEmpty()
         if (stored.isBlank()) return ""
         val protected = runCatching { protectSecret(stored, purpose) }.getOrNull() ?: return ""
-        check(prefs.edit().putString(key, protected).commit()) {
-            "Could not migrate protected setting: $key"
+        if (!prefs.edit().putString(key, protected).commit()) {
+            // Fail closed without crashing startup or retaining a usable plaintext secret.
+            runCatching { prefs.edit().remove(key).commit() }
+            return ""
         }
         return stored
     }

@@ -2559,7 +2559,21 @@ export class NatBeamEngine {
           earlyChunkBytes = 0;
         }
       }
-      }).catch(() => {});
+      }).catch((error: unknown) => {
+        const current = this.peers.get(sessionId);
+        if (!current) return;
+        const message = error instanceof Error ? error.message : 'Unexpected secure-session failure';
+        this.notice = {
+          id: generateUuid(),
+          tone: 'error',
+          title: 'Secure pairing failed',
+          message: message.toLowerCase().includes('same identity')
+            ? 'Both endpoints presented the same device identity. The connection was rejected; use a fresh guest identity and scan the current host invite again.'
+            : message.slice(0, 180),
+        };
+        this.emit();
+        this.removePeer(sessionId);
+      });
     };
   }
 

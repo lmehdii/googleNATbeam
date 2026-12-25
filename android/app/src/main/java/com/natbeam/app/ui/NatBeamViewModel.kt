@@ -10,6 +10,7 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+import android.util.Log
 import android.provider.OpenableColumns
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -52,6 +53,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
 import org.json.JSONObject
@@ -99,6 +102,11 @@ class NatBeamViewModel(
         var securityReady: Boolean = false,
         var localHelloSent: Boolean = false,
         var pendingHello: JSONObject? = null,
+        val pendingControlEnvelopes: MutableList<String> = mutableListOf(),
+        var pendingControlBytes: Int = 0,
+        var inboundJob: Job? = null,
+        val inboundMutex: Mutex = Mutex(),
+        val helloStarting: AtomicBoolean = AtomicBoolean(false),
         var securityVersion: Int? = null,
         val createdAt: Long = System.currentTimeMillis(),
         var openedAt: Long = 0L,
@@ -216,13 +224,19 @@ class NatBeamViewModel(
     private var feedTrackers: List<String> = emptyList()
     private var feedUpdatedAt: Long = 0L
 
-    private val _uiState = MutableStateFlow(NatBeamUiState(settings = settingsStore.loadSettings()))
+    private val _uiState = MutableStateFlow(
+        NatBeamUiState(settings = runCatching { settingsStore.loadSettings() }
+            .onFailure { Log.e("NATBeam", "Could not load saved settings; safe defaults will be used", it) }
+            .getOrElse { AppSettings() })
+    )
     val uiState: StateFlow<NatBeamUiState> = _uiState.asStateFlow()
 
     init {
         TransferForegroundService.onCancelRequested = { cancelAllActiveTransfers() }
 
-        val (cachedUrls, cachedTs) = settingsStore.loadCachedFeed()
+        val (cachedUrls, cachedTs) = runCatching { settingsStore.loadCachedFeed() }
+            .onFailure { Log.w("NATBeam", "Could not load cached tracker list", it) }
+            .getOrElse { emptyList<String>() to 0L }
         feedTrackers = cachedUrls
         feedUpdatedAt = cachedTs
 
@@ -247,7 +261,9 @@ class NatBeamViewModel(
     }
 
     private fun restoreOrPersistHostIdentity(room: String) {
-        val saved = settingsStore.loadHostIdentity(room)
+        val saved = runCatching { settingsStore.loadHostIdentity(room) }
+            .onFailure { Log.w("NATBeam", "Could not restore the saved host identity; using a temporary identity", it) }
+            .getOrNull()
         if (saved != null) {
             val restored = runCatching {
                 val kf = java.security.KeyFactory.getInstance("EC")
@@ -264,7 +280,8 @@ class NatBeamViewModel(
         }
         val privBytes = identityKeyPair.private.encoded
         if (privBytes != null && privBytes.isNotEmpty()) {
-            settingsStore.saveHostIdentity(room, identityPubB64u, NatBeamCrypto.encodeBase64Url(privBytes), hostSeq.get())
+            runCatching { settingsStore.saveHostIdentity(room, identityPubB64u, NatBeamCrypto.encodeBase64Url(privBytes), hostSeq.get()) }
+                .onFailure { Log.w("NATBeam", "Host identity could not be persisted; this session will use a temporary identity", it) }
         }
     }
 
@@ -272,8 +289,32 @@ class NatBeamViewModel(
         if (!isHostRole || roomCode.isBlank()) return
         val privBytes = identityKeyPair.private.encoded
         if (privBytes != null && privBytes.isNotEmpty()) {
-            settingsStore.saveHostIdentity(roomCode, identityPubB64u, NatBeamCrypto.encodeBase64Url(privBytes), hostSeq.get())
+            runCatching { settingsStore.saveHostIdentity(roomCode, identityPubB64u, NatBeamCrypto.encodeBase64Url(privBytes), hostSeq.get()) }
+                .onFailure { Log.w("NATBeam", "Host identity sequence could not be persisted", it) }
         }
+    }
+
+    /** Give every joining flow a guest key distinct from the pinned host identity. */
+    private fun prepareGuestIdentity(hostPubB64u: String?, hostFpB64u: String?): Boolean {
+        pinnedHostPub = hostPubB64u?.takeIf { it.isNotBlank() }
+        pinnedHostFp = hostFpB64u?.takeIf { it.isNotBlank() }
+            ?: pinnedHostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { fingerprint -> fingerprint.isNotEmpty() } }
+
+        // Never reuse the installation's persisted host key as the guest identity.
+        // Generate a new signing identity for this guest session and keep the self-pair
+        // rejection in the authenticated handshake as a second independent safeguard.
+        for (attempt in 0 until 3) {
+            val pair = runCatching { NatBeamCrypto.generateP256KeyPair() }
+                .onFailure { Log.e("NATBeam", "Could not generate a guest identity", it) }
+                .getOrNull() ?: return false
+            identityKeyPair = pair
+            identityPubB64u = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(identityKeyPair.public)
+            val samePinnedIdentity = pinnedHostPub == identityPubB64u ||
+                (pinnedHostFp != null && NatBeamCrypto.computeHostFingerprintB64u(identityPubB64u) == pinnedHostFp)
+            if (!samePinnedIdentity) return true
+        }
+        Log.e("NATBeam", "Could not create a guest identity distinct from the invited host after three attempts")
+        return false
     }
 
     fun currentInviteUrl(): String =
@@ -298,18 +339,18 @@ class NatBeamViewModel(
             ?: NatBeamCrypto.generateRoomKeyBytes()
         val encodedKey = NatBeamCrypto.encodeBase64Url(keyBytes)
 
-        val savedHost = savedStateHandle.get<String>("host_room_code")
-        isHostRole = asHost || (savedHost != null && savedHost == normalized)
+        // Role is explicit. A guest scanning an invite must not silently inherit the
+        // Android installation's previously saved host role for a matching room code.
+        isHostRole = asHost
         if (isHostRole) {
             savedStateHandle["host_room_code"] = normalized
             savedStateHandle["host_room_key"] = encodedKey
             restoreOrPersistHostIdentity(normalized)
             pinnedHostPub = identityPubB64u
             pinnedHostFp = NatBeamCrypto.computeHostFingerprintB64u(identityPubB64u)
-        } else {
-            pinnedHostPub = hostPubB64u?.takeIf { it.isNotBlank() }
-            pinnedHostFp = hostFpB64u?.takeIf { it.isNotBlank() }
-                ?: pinnedHostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
+        } else if (!prepareGuestIdentity(hostPubB64u, hostFpB64u)) {
+            showNotice("Could not join", "NATBeam could not create a separate guest identity. Close and reopen the app, then scan the invite again.", isError = true)
+            return
         }
 
         val gen = roomGeneration.incrementAndGet()
@@ -514,20 +555,18 @@ class NatBeamViewModel(
             return
         }
         val parsed = NatBeamProtocol.parseInviteInput(raw) ?: return
-        val savedHost = savedStateHandle.get<String>("host_room_code")
-        val asHost = savedHost != null && savedHost == parsed.room
+        // Opening an invite/deep link is always a guest action. The local host room is
+        // restored independently at app startup; matching room codes must not promote an invite to host.
         val keyToUse = parsed.key?.takeIf { it.isNotBlank() }
         if (keyToUse == null) {
-            if (!asHost) {
-                showNotice(
-                    "Missing encryption key",
-                    "This invite link is missing the #k= encryption key. Ask the host for the full link or QR.",
-                    isError = true
-                )
-            }
+            showNotice(
+                "Missing encryption key",
+                "This invite link is missing the #k= encryption key. Ask the host for the full link or QR.",
+                isError = true
+            )
             return
         }
-        startRoom(parsed.room, keyToUse, asHost = asHost, hostPubB64u = parsed.hostPub, hostFpB64u = parsed.hostFp)
+        startRoom(parsed.room, keyToUse, asHost = false, hostPubB64u = parsed.hostPub, hostFpB64u = parsed.hostFp)
     }
 
     fun enqueueSharedUris(uris: List<Uri>) {
@@ -830,13 +869,12 @@ class NatBeamViewModel(
             },
             onText = { raw ->
                 val session = sessions[sessionId] ?: return@attachDataChannelObserver
-                val decrypted = runCatching { decryptControlForSession(session, raw) }.getOrNull()
-                    ?: return@attachDataChannelObserver
-                handleControlMessage(session, decrypted)
+                enqueueControlEnvelope(session, raw, "WebRTC")
             },
             onBinary = { bytes ->
                 val session = sessions[sessionId] ?: return@attachDataChannelObserver
-                handleIncomingBinary(session, bytes, isPlainLan = false)
+                runCatching { handleIncomingBinary(session, bytes, isPlainLan = false) }
+                    .onFailure { error -> reportPeerCallbackFailure(session, "WebRTC data", error) }
             }
         )
     }
@@ -867,17 +905,19 @@ class NatBeamViewModel(
             onControl = { rawJson, socket ->
                 val sid = socketToSessionId[socket] ?: return@DirectLanTransport
                 val session = sessions[sid] ?: return@DirectLanTransport
-                val json = runCatching { decryptControlForSession(session, rawJson) }.getOrNull() ?: return@DirectLanTransport
-                handleControlMessage(session, json)
+                enqueueControlEnvelope(session, rawJson, "Direct LAN")
             },
             onBinary = { bytes, socket ->
                 val sid = socketToSessionId[socket] ?: return@DirectLanTransport
                 val session = sessions[sid] ?: return@DirectLanTransport
-                handleIncomingBinary(session, bytes, isPlainLan = true)
+                runCatching { handleIncomingBinary(session, bytes, isPlainLan = true) }
+                    .onFailure { error -> reportPeerCallbackFailure(session, "Direct LAN data", error) }
             },
             onDisconnected = { socket ->
-                val sid = socketToSessionId.remove(socket) ?: return@DirectLanTransport
-                handleSessionDisconnected(sid)
+                runCatching {
+                    val sid = socketToSessionId.remove(socket) ?: return@runCatching
+                    handleSessionDisconnected(sid)
+                }.onFailure { Log.e("NATBeam", "Direct LAN disconnect callback failed", it) }
             }
         )
         lanTransport = transport
@@ -931,19 +971,23 @@ class NatBeamViewModel(
                 if (trimmed.isNotEmpty() && !trimmed.contains("\"_wt\"")) {
                     val plain = runCatching { JSONObject(trimmed) }.getOrNull()
                     if (plain?.optString("kind") == "pair:init") {
-                        handlePairInit(session, plain)
+                        viewModelScope.launch(Dispatchers.IO) {
+                            session.inboundMutex.withLock {
+                                runCatching { handlePairInit(session, plain) }
+                                    .onFailure { error -> reportPeerCallbackFailure(session, "Hotspot pairing", error) }
+                            }
+                        }
                         return@LocalWebServer
                     }
                     return@LocalWebServer
                 }
-                val json = runCatching { decryptControlForSession(session, rawText) }.getOrNull()
-                    ?: return@LocalWebServer
-                handleControlMessage(session, json)
+                enqueueControlEnvelope(session, rawText, "Hotspot WebSocket")
             },
             onBinaryMessage = { client, bytes ->
                 val sid = wsToSessionId[client.id] ?: return@LocalWebServer
                 val session = sessions[sid] ?: return@LocalWebServer
-                handleIncomingBinary(session, bytes, isPlainLan = false)
+                runCatching { handleIncomingBinary(session, bytes, isPlainLan = false) }
+                    .onFailure { error -> reportPeerCallbackFailure(session, "Hotspot data", error) }
             },
             onClientClosed = { client ->
                 val sid = wsToSessionId.remove(client.id) ?: return@LocalWebServer
@@ -1128,6 +1172,10 @@ class NatBeamViewModel(
             if (kind == "NB1") {
                 runCatching { tearDownTransports() }
                 isHostRole = false
+                if (!prepareGuestIdentity(decoded.hostPub, null)) {
+                    _uiState.update { it.copy(directSignalStatus = "Could not create a separate guest identity.") }
+                    return@launch
+                }
                 if (!decoded.room.isNullOrBlank()) {
                     roomCode = decoded.room
                     infoHashBinary = NatBeamCrypto.toLatin1String(NatBeamCrypto.deriveInfoHash(roomCode))
@@ -1273,8 +1321,8 @@ class NatBeamViewModel(
                     .put("sig", hostSig)
                 val sent = session.wsClient?.sendText(ack.toString()) == true
                 if (!sent) throw IllegalStateException("Could not send signed hotspot handshake response")
-            }.onFailure {
-                closeSession(session.id)
+            }.onFailure { error ->
+                reportPeerCallbackFailure(session, "Hotspot pairing", error)
             }
         }
     }
@@ -1337,23 +1385,26 @@ class NatBeamViewModel(
     }
 
     private fun sendControlBlocking(session: PeerSession, payload: JSONObject): Boolean = synchronized(session) {
-        val envelope = encryptControlForSession(session, payload) ?: return@synchronized false
-        runCatching {
+        try {
+            val envelope = encryptControlForSession(session, payload) ?: return@synchronized false
             when (session.transport) {
                 TransportKind.DIRECT_LAN -> {
-                    val sock = session.socket ?: return@runCatching false
+                    val sock = session.socket ?: return@synchronized false
                     lanTransport?.sendFrame(sock, DirectLanTransport.TYPE_CONTROL, envelope.toByteArray(Charsets.UTF_8)) == true
                 }
                 TransportKind.HOTSPOT_WS -> {
-                    val ws = session.wsClient ?: return@runCatching false
+                    val ws = session.wsClient ?: return@synchronized false
                     ws.sendText(envelope)
                 }
                 TransportKind.WEBRTC -> {
-                    val dc = session.dc ?: return@runCatching false
+                    val dc = session.dc ?: return@synchronized false
                     rtcManager.sendText(dc, envelope)
                 }
             }
-        }.getOrDefault(false)
+        } catch (error: Exception) {
+            Log.e("NATBeam", "Could not send ${payload.optString("kind", "control")} on ${session.transport}", error)
+            false
+        }
     }
 
     private fun sendControl(session: PeerSession, payload: JSONObject): Boolean {
@@ -1364,7 +1415,7 @@ class NatBeamViewModel(
     }
 
     private fun sendHello(session: PeerSession) {
-        if (session.localHelloSent || session.localEcdhKeyPair != null || session.sessionKeysV3 != null) return
+        if (!session.helloStarting.compareAndSet(false, true)) return
         try {
             val ephemeral = NatBeamCrypto.generateP256KeyPair()
             val ecdhPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(ephemeral.public)
@@ -1372,39 +1423,108 @@ class NatBeamViewModel(
             session.localEcdhKeyPair = ephemeral
             session.localEcdhNonce = nonce
             viewModelScope.launch(Dispatchers.IO) {
-                runCatching {
-                    val signature = NatBeamCrypto.signP256B64u(
-                        identityKeyPair.private,
-                        NatBeamProtocol.canonicalPeerKeyBindingPayloadV3(roomCode, identityPubB64u, ecdhPub, nonce)
-                    )
-                    val hello = JSONObject()
-                        .put("kind", "hello")
-                        .put("protocolVersion", 3)
-                        .put("instanceId", instanceId)
-                        .put("name", _uiState.value.settings.deviceName)
-                        .put("deviceType", "mobile")
-                        .put("os", "Android ${Build.VERSION.RELEASE}")
-                        .put("browser", "NATBeam Android")
-                        .put("isHost", isHostRole)
-                        .put("createdAt", createdAt)
-                        .put("pub", identityPubB64u)
-                        .put("ecdhPub", ecdhPub)
-                        .put("ecdhNonce", nonce)
-                        .put("ecdhSig", signature)
-                    if (!sendControlBlocking(session, hello)) throw IllegalStateException("Could not send authenticated hello")
-                    session.localHelloSent = true
-                    val pending = session.pendingHello
-                    session.pendingHello = null
-                    if (pending != null) handleControlMessage(session, pending)
-                }.onFailure { error ->
-                    _uiState.update { it.copy(noticeTitle = "Secure pairing unavailable", noticeMessage = error.message ?: "Could not initialize the key agreement.", noticeIsError = true) }
-                    closeSession(session.id)
+                session.inboundMutex.withLock {
+                    runCatching {
+                        if (sessions[session.id] !== session) return@runCatching
+                        val signature = NatBeamCrypto.signP256B64u(
+                            identityKeyPair.private,
+                            NatBeamProtocol.canonicalPeerKeyBindingPayloadV3(roomCode, identityPubB64u, ecdhPub, nonce)
+                        )
+                        val hello = JSONObject()
+                            .put("kind", "hello")
+                            .put("protocolVersion", 3)
+                            .put("instanceId", instanceId)
+                            .put("name", _uiState.value.settings.deviceName)
+                            .put("deviceType", "mobile")
+                            .put("os", "Android ${Build.VERSION.RELEASE}")
+                            .put("browser", "NATBeam Android")
+                            .put("isHost", isHostRole)
+                            .put("createdAt", createdAt)
+                            .put("pub", identityPubB64u)
+                            .put("ecdhPub", ecdhPub)
+                            .put("ecdhNonce", nonce)
+                            .put("ecdhSig", signature)
+                        if (!sendControlBlocking(session, hello)) {
+                            throw IllegalStateException("Could not send authenticated hello")
+                        }
+                        session.localHelloSent = true
+                        val pendingHello = session.pendingHello
+                        session.pendingHello = null
+                        if (pendingHello != null) handleControlMessage(session, pendingHello)
+
+                        // Remote controls may have arrived before our hello finished sending.
+                        // Drain them in wire order now: the remote hello establishes the pairwise
+                        // keys, and a following session:confirm must then be decrypted with them.
+                        while (session.pendingControlEnvelopes.isNotEmpty()) {
+                            val pendingRaw = session.pendingControlEnvelopes.removeAt(0)
+                            session.pendingControlBytes = (session.pendingControlBytes - pendingRaw.length).coerceAtLeast(0)
+                            val pendingControl = decryptControlForSession(session, pendingRaw) ?: continue
+                            handleControlMessage(session, pendingControl)
+                        }
+                    }.onFailure { error ->
+                        reportPeerCallbackFailure(session, "Secure pairing", error)
+                    }
                 }
             }
         } catch (error: Exception) {
-            _uiState.update { it.copy(noticeTitle = "Secure pairing unavailable", noticeMessage = error.message ?: "Could not initialize the key agreement.", noticeIsError = true) }
-            closeSession(session.id)
+            reportPeerCallbackFailure(session, "Secure pairing", error)
         }
+    }
+
+    private fun enqueueControlEnvelope(session: PeerSession, raw: String, source: String) {
+        // Preserve the exact transport delivery order. Launching one independent coroutine
+        // per DataChannel message can otherwise let session:confirm overtake hello on IO.
+        synchronized(session) {
+            val previous = session.inboundJob
+            session.inboundJob = viewModelScope.launch(Dispatchers.IO) {
+                if (previous != null) previous.join()
+                session.inboundMutex.withLock {
+                    if (sessions[session.id] !== session || sessionClosed) return@withLock
+                    if (!session.localHelloSent) {
+                        val nextBytes = session.pendingControlBytes + raw.length
+                        if (session.pendingControlEnvelopes.size >= 16 || nextBytes > 256 * 1024) {
+                            reportPeerCallbackFailure(
+                                session,
+                                source,
+                                IllegalStateException("Too many control messages arrived before secure hello completed")
+                            )
+                            return@withLock
+                        }
+                        session.pendingControlEnvelopes.add(raw)
+                        session.pendingControlBytes = nextBytes
+                        return@withLock
+                    }
+                    runCatching {
+                        val decoded = decryptControlForSession(session, raw) ?: return@runCatching
+                        handleControlMessage(session, decoded)
+                    }.onFailure { error ->
+                        reportPeerCallbackFailure(session, source, error)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun reportPeerCallbackFailure(session: PeerSession, source: String, error: Throwable) {
+        Log.e("NATBeam", "$source callback failed for session ${session.id}", error)
+        if (sessions[session.id] !== session) return
+        val rawMessage = error.message?.takeIf { it.isNotBlank() } ?: "Unexpected secure-session error"
+        val userMessage = when {
+            rawMessage.contains("Self-pairing", ignoreCase = true) ->
+                "Both sides presented the same device identity. The connection was rejected safely. Re-scan the current host invite to start a fresh guest identity."
+            else -> rawMessage.take(180)
+        }
+        runCatching {
+            _uiState.update {
+                it.copy(
+                    noticeTitle = "Secure pairing failed",
+                    noticeMessage = "$source: $userMessage",
+                    noticeIsError = true
+                )
+            }
+        }
+        runCatching { closeSession(session.id) }
+            .onFailure { Log.e("NATBeam", "Could not close failed peer session ${session.id}", it) }
     }
 
     private fun sendSessionConfirmation(session: PeerSession) {
@@ -1482,6 +1602,9 @@ class NatBeamViewModel(
                 if (session.pub.isNotEmpty() && session.pub != remotePub) {
                     closeSession(session.id)
                     return
+                }
+                if (remotePub == identityPubB64u) {
+                    throw IllegalStateException("Self-pairing is not allowed: both endpoints advertised the same device identity")
                 }
 
                 val localEcdh = session.localEcdhKeyPair ?: run { closeSession(session.id); return }

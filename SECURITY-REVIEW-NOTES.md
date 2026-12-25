@@ -18,6 +18,15 @@
 - Added cross-platform HKDF fixed-vector tests plus browser session, replay and data-integrity tests.
 - Added `npm test` and `npm run validate` scripts.
 
+## Android pairing regression fix in this package
+
+- Invite/deep-link opens are always treated as guest actions; a room-code collision with the locally saved host room cannot silently switch the phone into host mode.
+- Each guest join (including manual NB1 answer) generates a fresh P-256 signing identity, separate from the persisted host identity and checked against the pinned host key. The protocol-level same-identity rejection is retained.
+- Incoming Android control frames are processed in transport order. A small bounded queue holds frames received before the local hello is sent, then drains hello before any pairwise-encrypted confirmation. Independent IO coroutines can no longer reorder hello and confirmation.
+- WebRTC data-channel observer registration and open notification are idempotent; callback exceptions are contained at the native boundary and secure-handshake failures now close only the peer session and show an error.
+- Android settings and host-identity persistence failures no longer intentionally crash ViewModel startup; secrets still fail closed and no plaintext secret fallback is added.
+- Uncaught Kotlin/Java exceptions are recorded to app-private `natbeam-last-crash.txt` and Logcat. This does not capture native process kills or guarantee recovery from native WebRTC crashes.
+
 ## Known limitations / not certified
 
 - This change has not received an independent cryptographic audit. It is a project protocol and should not be described as formally audited or production-certified.
@@ -33,6 +42,8 @@
 ## Validation performed in this environment
 
 - All 32 TypeScript/TSX source files passed TypeScript transpilation syntax parsing with TypeScript 5.8.3.
+- After the Android pairing fix, all 32 TypeScript/TSX files were transpilation-parsed again with zero diagnostics; the Android project-generator templates for the changed app classes were rendered in memory and matched the checked-in Android source byte-for-byte.
+- The modified Android Kotlin files were parsed by `kotlinc` with no syntax diagnostics. A full Kotlin/Android compile still cannot be claimed because this environment lacks Android SDK and project dependencies; unresolved Android/WebRTC symbols are expected in that standalone parse.
 - The core TypeScript cryptography/protocol and engine modules passed a strict targeted `tsc --noEmit` check using a minimal ambient declaration for the unavailable `fflate` type package.
 - The three NATBeam v3 browser crypto tests passed in an isolated Node 22 Web Crypto harness using the actual project SAS word list.
 - The Android v3 HKDF test vector was executed from compiled Kotlin and matched the expected transcript hash and all four directional/purpose-specific key values.

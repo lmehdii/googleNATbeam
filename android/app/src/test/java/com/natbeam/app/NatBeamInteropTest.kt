@@ -94,6 +94,20 @@ class NatBeamInteropTest {
         assertTrue(tampered.isFailure)
     }
     @Test
+    fun v3RejectsEndpointsWithTheSameIdentity() {
+        val ecdh = NatBeamCrypto.generateP256KeyPair()
+        val ecdhPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(ecdh.public)
+        val result = runCatching {
+            NatBeamCrypto.derivePairSessionKeysV3(
+                "ABCD-2345", ByteArray(32), "same-identity", "same-identity",
+                ecdhPub, ecdhPub, "nonce-a", "nonce-b"
+            )
+        }
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull()?.message?.contains("Self-pairing") == true)
+    }
+
+    @Test
     fun v3HkdfMatchesCrossPlatformFixedProtocolVector() {
         val shared = ByteArray(32) { it.toByte() }
         val keys = NatBeamCrypto.derivePairSessionKeysV3(

@@ -25,3 +25,12 @@
 ## Build/test caveat
 
 See `SECURITY-REVIEW-NOTES.md` for exact validation performed and items that remain to be tested on real devices.
+
+## Android pairing/crash recovery
+
+- Made the Android guest role explicit for invite joins so a scanned host invite cannot inherit the local saved-host role.
+- Added a separate freshly generated guest signing identity for standard invite joins and manual NB1 answers; the pinned host identity remains separate. The same-identity rejection remains enabled.
+- Serialized incoming v3 control envelopes in transport-delivery order and added a bounded pre-hello queue, so an arriving confirmation cannot overtake hello or be decrypted with the wrong key.
+- Made WebRTC data-channel observer registration/open delivery idempotent and guarded native callback boundaries.
+- Converted secure-handshake callback failures into visible pairing errors and controlled session teardown rather than uncaught callback-thread exceptions.
+- Added an app-private last-crash report (`natbeam-last-crash.txt`) and Logcat entry for uncaught Kotlin/Java exceptions.
