@@ -93,4 +93,17 @@ class NatBeamInteropTest {
         }
         assertTrue(tampered.isFailure)
     }
+    @Test
+    fun v3HkdfMatchesCrossPlatformFixedProtocolVector() {
+        val shared = ByteArray(32) { it.toByte() }
+        val keys = NatBeamCrypto.derivePairSessionKeysV3(
+            "ABCD-2345", shared, "A-Identity", "B-Identity", "A-ECDH", "B-ECDH", "AAA", "BBB"
+        )
+        assertEquals("OQ2lCFya6O86Wqyx6N5Vy02sLUfWvrH-BYKar-xR1Xk", NatBeamCrypto.encodeBase64Url(keys.sendControlKey))
+        assertEquals("XGojtC5G6twZ-Z08dgUmbFaRMRQ7FMfilK-AhP8tp5o", NatBeamCrypto.encodeBase64Url(keys.receiveControlKey))
+        assertEquals("dmc7NM6PgHKqI9hgUJw83dc8hNaRjGDRqmnhHt22zY4", NatBeamCrypto.encodeBase64Url(keys.sendDataKey))
+        assertEquals("yrk0DRBh__wZwvVV6fGeQVpXR-7Rjw4v1eSiLqZ52O0", NatBeamCrypto.encodeBase64Url(keys.receiveDataKey))
+        assertEquals("yNcnPNfjlEEfTnoFLNHh4YaWfN09Y2J6nbaXh_cdZUA", keys.transcriptHashB64u)
+    }
+
 }

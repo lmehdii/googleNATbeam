@@ -9,7 +9,9 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "build:website": "node scripts/build-website.mjs"
+    "build:website": "node scripts/build-website.mjs",
+    "test": "tsx --test src/core/*.test.ts",
+    "validate": "npm run lint && npm test && npm run build && npm run build:website"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

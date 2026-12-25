@@ -46,10 +46,7 @@ object NatBeamProtocol {
     )
 
     private val random = SecureRandom()
-    private val PRE_ADMISSION_KINDS = setOf(
-        "hello", "hs:init", "hs:resp", "hs:confirm", "hs:error",
-        "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye"
-    )
+    private val PRE_ADMISSION_KINDS = setOf("hello", "session:confirm", "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye")
 
     fun isHostControlKind(kind: String): Boolean =
         kind == "host:approved" || kind == "host:declined" || kind == "host:kicked"
@@ -333,6 +330,15 @@ object NatBeamProtocol {
     ): ByteArray =
         "natbeam-host-v2|$kind|${normalizeRoomCode(roomCode)}|$hostPub|$targetInstanceId|$seq|$issuedAt"
             .toByteArray(Charsets.UTF_8)
+
+    fun canonicalPeerKeyBindingPayloadV3(
+        roomCode: String,
+        identityPub: String,
+        ecdhPub: String,
+        nonceB64u: String
+    ): ByteArray = NatBeamCrypto.canonicalPeerKeyBindingPayloadV3(
+        normalizeRoomCode(roomCode), identityPub, ecdhPub, nonceB64u
+    )
 
     fun canonicalPairAckPayload(
         roomCode: String,

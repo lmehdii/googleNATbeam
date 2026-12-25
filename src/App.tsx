@@ -105,10 +105,10 @@ export default function App() {
   }, [settings.webBaseUrl, snap?.room, snap?.keyRaw, snap?.hostFp, snap?.hostPub]);
 
   const approvedCount = snap
-    ? snap.peers.filter((p) => p.verified && p.admission === 'approved').length
+    ? snap.peers.filter((p) => p.verified && p.securityReady && p.admission === 'approved').length
     : 0;
   const hasPendingGuest = snap
-    ? snap.peers.some((p) => p.verified && p.admission === 'pending')
+    ? snap.peers.some((p) => p.verified && p.securityReady && p.admission === 'pending')
     : false;
   const canSend = approvedCount > 0 && !snap?.blockedReason;
 
@@ -134,9 +134,11 @@ export default function App() {
 
   const handleShowPairQr = useCallback(() => {
     if (!snap || !inviteUrl) return;
-    const sas = snap.sasWords.length > 0
-      ? `Verify: ${snap.sasWords.join(' · ')}${snap.sasCode ? ` [${snap.sasCode}]` : ''}`
-      : '';
+    const sas = snap.sasWords.length >= 4
+      ? `Verify: ${snap.sasWords[0]}-${snap.sasWords[1]}-${snap.sasWords[2]}-${snap.sasWords[3]}`
+      : snap.sasWords.length >= 2
+        ? `Verify: ${snap.sasWords.join('-')}`
+        : '';
     setQrState({
       open: true,
       title: 'Scan to join',
@@ -390,7 +392,6 @@ export default function App() {
             <PairingCard
               room={snap.room}
               sasWords={snap.sasWords}
-              sasCode={snap.sasCode}
               isHost={snap.isHost}
               onCopyLink={handleCopyLink}
               onCopyRoomCode={handleCopyRoomCode}

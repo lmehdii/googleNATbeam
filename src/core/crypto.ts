@@ -5,25 +5,184 @@ import {
   toBase64Url,
   toLatin1BinaryString,
 } from './protocol';
-import {
-  DIR_I2R,
-  DIR_R2I,
-  ReplayWindow,
-  SeqCounter,
-  buildCtrlAad,
-  buildDataAad,
-  buildDirectionalIv,
-  clearBytes,
-  packBinaryChunkV3,
-  unpackBinaryChunkV3,
-  type DirectionCode,
-  type HandshakeRole,
-  type SessionKeyScheduleRaw,
-} from './protocolV3';
-import type { ControlEnvelope, ControlMessage, V3ControlEnvelope } from './types';
+import type { ControlEnvelope, ControlMessage } from './types';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
+
+
+const MAX_GCM_SEQUENCE = 0x7fffffffffffffffn;
+
+/** Creates unique 96-bit GCM nonces: a per-key random 32-bit prefix + a 64-bit counter. */
+export class GcmNonceSequence {
+  private readonly prefix = getRandomBytes(4);
+  private nextSequence = 0n;
+
+  next(): { iv: Uint8Array; sequence: bigint } {
+    if (this.nextSequence >= MAX_GCM_SEQUENCE) {
+      throw new Error('AES-GCM nonce sequence exhausted; establish a new session.');
+    }
+    const sequence = this.nextSequence++;
+    const iv = new Uint8Array(12);
+    iv.set(this.prefix, 0);
+    new DataView(iv.buffer).setBigUint64(4, sequence, false);
+    return { iv, sequence };
+  }
+}
+
+/** Bounded replay window for authenticated ordered or mildly reordered session packets. */
+export class GcmReplayWindow {
+  private prefixB64u: string | null = null;
+  private highest = -1n;
+  private bitmap = 0n;
+  private readonly windowSize: bigint;
+  private readonly mask: bigint;
+
+  constructor(windowSize = 128) {
+    if (!Number.isInteger(windowSize) || windowSize < 1 || windowSize > 1024) {
+      throw new Error('Replay window must be between 1 and 1024 packets.');
+    }
+    this.windowSize = BigInt(windowSize);
+    this.mask = (1n << this.windowSize) - 1n;
+  }
+
+  /** Must be called only after the packet's GCM authentication tag has been verified. */
+  commit(iv: Uint8Array): boolean {
+    if (iv.byteLength !== 12) return false;
+    const prefix = toBase64Url(iv.subarray(0, 4));
+    const sequence = new DataView(iv.buffer, iv.byteOffset, iv.byteLength).getBigUint64(4, false);
+    if (sequence > MAX_GCM_SEQUENCE) return false;
+    if (this.prefixB64u !== null && this.prefixB64u !== prefix) return false;
+    if (this.prefixB64u === null) this.prefixB64u = prefix;
+
+    if (this.highest < 0n) {
+      this.highest = sequence;
+      this.bitmap = 1n;
+      return true;
+    }
+    if (sequence > this.highest) {
+      const shift = sequence - this.highest;
+      this.bitmap = shift >= this.windowSize ? 1n : ((this.bitmap << shift) | 1n) & this.mask;
+      this.highest = sequence;
+      return true;
+    }
+    const age = this.highest - sequence;
+    if (age >= this.windowSize) return false;
+    const bit = 1n << age;
+    if ((this.bitmap & bit) !== 0n) return false;
+    this.bitmap |= bit;
+    return true;
+  }
+}
+
+function controlSequenceAad(sequence: bigint): Uint8Array {
+  return TEXT_ENCODER.encode(`NATBeam-Control-v3|${sequence.toString()}`);
+}
+
+function readSequence(iv: Uint8Array): bigint {
+  if (iv.byteLength !== 12) throw new Error('Session IV must be exactly 12 bytes');
+  return new DataView(iv.buffer, iv.byteOffset, iv.byteLength).getBigUint64(4, false);
+}
+
+export interface PairSessionKeysV3 {
+  sendControlKey: CryptoKey;
+  receiveControlKey: CryptoKey;
+  sendDataKey: CryptoKey;
+  receiveDataKey: CryptoKey;
+  sendControlNonces: GcmNonceSequence;
+  receiveControlReplay: GcmReplayWindow;
+  sendDataNonces: GcmNonceSequence;
+  receiveDataReplay: GcmReplayWindow;
+  transcriptHashB64u: string;
+  sasWords: string[];
+}
+
+function concatBytes(...parts: Uint8Array[]): Uint8Array {
+  const size = parts.reduce((total, part) => total + part.byteLength, 0);
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
+
+/**
+ * NATBeam v3 session KDF. Produces independent directional control/data keys
+ * from a fresh per-peer ECDH secret and a transcript-bound HKDF context.
+ */
+export async function derivePairSessionKeysV3(
+  roomCode: string,
+  sharedSecret: Uint8Array,
+  localIdentityPub: string,
+  remoteIdentityPub: string,
+  localEcdhPub: string,
+  remoteEcdhPub: string,
+  localNonceB64u: string,
+  remoteNonceB64u: string,
+): Promise<PairSessionKeysV3> {
+  if (sharedSecret.byteLength !== 32) throw new Error('P-256 ECDH secret must be 32 bytes.');
+  if (localIdentityPub === remoteIdentityPub) throw new Error('A peer cannot establish a session with the same identity key.');
+  const localIsLow = localIdentityPub < remoteIdentityPub;
+  const lowIdentity = localIsLow ? localIdentityPub : remoteIdentityPub;
+  const highIdentity = localIsLow ? remoteIdentityPub : localIdentityPub;
+  const lowEcdh = localIsLow ? localEcdhPub : remoteEcdhPub;
+  const highEcdh = localIsLow ? remoteEcdhPub : localEcdhPub;
+  const lowNonce = localIsLow ? localNonceB64u : remoteNonceB64u;
+  const highNonce = localIsLow ? remoteNonceB64u : localNonceB64u;
+  const context = TEXT_ENCODER.encode(
+    `NATBeam-Session-Transcript-v3\n3\n${roomCode.trim().toUpperCase()}\n${lowIdentity}\n${highIdentity}\n${lowEcdh}\n${highEcdh}\n${lowNonce}\n${highNonce}`,
+  );
+  const transcriptHash = new Uint8Array(await getSubtle().digest('SHA-256', context as BufferSource));
+  const salt = new Uint8Array(await getSubtle().digest(
+    'SHA-256',
+    TEXT_ENCODER.encode('NATBeam-HKDF-Salt-v3').buffer as ArrayBuffer,
+  ));
+  const ikm = await getSubtle().importKey('raw', sharedSecret as BufferSource, 'HKDF', false, ['deriveBits']);
+  const contextLabel = toBase64Url(transcriptHash);
+  const derive = async (label: string): Promise<CryptoKey> => {
+    const info = TEXT_ENCODER.encode(`NATBeam/v3/${label}|${contextLabel}`);
+    const raw = await getSubtle().deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: salt as BufferSource, info: info as BufferSource },
+      ikm,
+      256,
+    );
+    return getSubtle().importKey('raw', raw, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  };
+
+  const [lowToHighControl, highToLowControl, lowToHighData, highToLowData] = await Promise.all([
+    derive('low-to-high-control'),
+    derive('high-to-low-control'),
+    derive('low-to-high-data'),
+    derive('high-to-low-data'),
+  ]);
+  const sasInput = concatBytes(
+    TEXT_ENCODER.encode('NATBeam-SAS-v3|'),
+    sharedSecret,
+    transcriptHash,
+  );
+  const sasDigest = new Uint8Array(await getSubtle().digest('SHA-256', sasInput as BufferSource));
+  const sasWords = Array.from({ length: 6 }, (_, index) => {
+    const value = ((sasDigest[index * 2] << 8) | sasDigest[index * 2 + 1]) & 0x0fff;
+    const first = SAS_WORDS[(value >>> 6) & 0x3f];
+    const second = SAS_WORDS[value & 0x3f];
+    return `${first}-${second}`;
+  });
+
+  return {
+    sendControlKey: localIsLow ? lowToHighControl : highToLowControl,
+    receiveControlKey: localIsLow ? highToLowControl : lowToHighControl,
+    sendDataKey: localIsLow ? lowToHighData : highToLowData,
+    receiveDataKey: localIsLow ? highToLowData : lowToHighData,
+    sendControlNonces: new GcmNonceSequence(),
+    receiveControlReplay: new GcmReplayWindow(),
+    sendDataNonces: new GcmNonceSequence(),
+    receiveDataReplay: new GcmReplayWindow(256),
+    transcriptHashB64u: toBase64Url(transcriptHash),
+    sasWords,
+  };
+}
 
 function getSubtle(): SubtleCrypto {
   const subtle = globalThis.crypto?.subtle;
@@ -114,7 +273,7 @@ export async function importIdentityKeypairFromJwk(
     'jwk',
     privJwk,
     { name: 'ECDSA', namedCurve: 'P-256' },
-    true,
+    false,
     ['sign'],
   );
   const publicKey = await importEcdsaPublicKeyB64u(pubB64u);
@@ -175,10 +334,13 @@ export async function verifyPayloadBytes(
 export async function encryptControlMessage(
   key: CryptoKey,
   message: ControlMessage,
+  nonceSequence?: GcmNonceSequence,
 ): Promise<ControlEnvelope> {
-  const iv = getRandomBytes(12);
+  const nonce = nonceSequence?.next();
+  const iv = nonce?.iv ?? getRandomBytes(12);
+  const aad = nonce ? controlSequenceAad(nonce.sequence) : undefined;
   const plain = TEXT_ENCODER.encode(JSON.stringify(message));
-  const ct = await aesGcmEncrypt(key, iv, plain);
+  const ct = await aesGcmEncrypt(key, iv, plain, aad);
   return {
     _wt: {
       iv: toBase64Url(iv),
@@ -190,14 +352,51 @@ export async function encryptControlMessage(
 export async function decryptControlMessage(
   key: CryptoKey,
   envelope: ControlEnvelope,
+  replayWindow?: GcmReplayWindow,
 ): Promise<ControlMessage> {
   if (!envelope?._wt?.iv || !envelope?._wt?.ct) {
     throw new Error('Invalid encrypted control envelope');
   }
   const iv = fromBase64Url(envelope._wt.iv);
   const ct = fromBase64Url(envelope._wt.ct);
-  const plain = await aesGcmDecrypt(key, iv, ct);
+  const aad = replayWindow ? controlSequenceAad(readSequence(iv)) : undefined;
+  const plain = await aesGcmDecrypt(key, iv, ct, aad);
+  if (replayWindow && !replayWindow.commit(iv)) {
+    throw new Error('Replayed or invalid session control packet');
+  }
   return JSON.parse(TEXT_DECODER.decode(plain)) as ControlMessage;
+}
+
+export async function encryptSessionDataChunk(
+  key: CryptoKey,
+  nonceSequence: GcmNonceSequence,
+  transferId: string,
+  chunkIndex: number,
+  plaintext: Uint8Array,
+): Promise<{ iv: Uint8Array; ciphertext: Uint8Array; sequence: bigint }> {
+  const nonce = nonceSequence.next();
+  const aad = TEXT_ENCODER.encode(
+    `NATBeam-Data-v3|${transferId}|${chunkIndex}|${nonce.sequence.toString()}`,
+  );
+  const ciphertext = await aesGcmEncrypt(key, nonce.iv, plaintext, aad);
+  return { iv: nonce.iv, ciphertext, sequence: nonce.sequence };
+}
+
+export async function decryptSessionDataChunk(
+  key: CryptoKey,
+  replayWindow: GcmReplayWindow,
+  transferId: string,
+  chunkIndex: number,
+  iv: Uint8Array,
+  ciphertext: Uint8Array,
+): Promise<Uint8Array> {
+  const sequence = readSequence(iv);
+  const aad = TEXT_ENCODER.encode(
+    `NATBeam-Data-v3|${transferId}|${chunkIndex}|${sequence.toString()}`,
+  );
+  const plaintext = await aesGcmDecrypt(key, iv, ciphertext, aad);
+  if (!replayWindow.commit(iv)) throw new Error('Replayed or invalid session data packet');
+  return plaintext;
 }
 
 export async function deriveInfoHashRaw(roomCode: string): Promise<Uint8Array> {
@@ -257,7 +456,7 @@ export interface EcdhKeyPair {
 export async function generateEcdhKeypair(): Promise<EcdhKeyPair> {
   const kp = await getSubtle().generateKey(
     { name: 'ECDH', namedCurve: 'P-256' },
-    false,
+    true,
     ['deriveBits'],
   );
   const rawPub = new Uint8Array(await getSubtle().exportKey('raw', kp.publicKey));
@@ -305,178 +504,17 @@ export async function derivePairSessionKey(
   pubB: string,
 ): Promise<CryptoKey> {
   const [lo, hi] = [pubA, pubB].sort();
-  const input = TEXT_ENCODER.encode(
-    `natbeam-pair-key-v2|${roomCode.trim().toUpperCase()}|${toBase64Url(sharedX32)}|${lo}|${hi}`,
+  const saltInput = TEXT_ENCODER.encode(`NATBeam-legacy-room-salt-v2|${roomCode.trim().toUpperCase()}|${lo}|${hi}`);
+  const salt = await getSubtle().digest('SHA-256', saltInput as BufferSource);
+  const ikm = await getSubtle().importKey('raw', sharedX32 as BufferSource, 'HKDF', false, ['deriveBits']);
+  const info = TEXT_ENCODER.encode('NATBeam/legacy-pair-session-key-v2');
+  const keyBytes = await getSubtle().deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt, info: info as BufferSource },
+    ikm,
+    256,
   );
-  const keyBytes = new Uint8Array(await getSubtle().digest('SHA-256', input as BufferSource));
   return getSubtle().importKey(
-    'raw',
-    keyBytes as BufferSource,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
+    'raw', keyBytes, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'],
   );
 }
-
-export interface V3SessionContext {
-  role: HandshakeRole;
-  sessionId: Uint8Array;
-  sendDir: DirectionCode;
-  recvDir: DirectionCode;
-  sendCtrlKey: CryptoKey;
-  recvCtrlKey: CryptoKey;
-  sendDataKey: CryptoKey;
-  recvDataKey: CryptoKey;
-  sendCtrlSalt: Uint8Array;
-  recvCtrlSalt: Uint8Array;
-  sendDataSalt: Uint8Array;
-  recvDataSalt: Uint8Array;
-  sendCtrlSeq: SeqCounter;
-  sendDataSeq: SeqCounter;
-  recvCtrlReplay: ReplayWindow;
-  recvDataReplay: ReplayWindow;
-}
-
-async function importRawAesNonExtractable(raw: Uint8Array, usage: KeyUsage[]): Promise<CryptoKey> {
-  return getSubtle().importKey(
-    'raw',
-    raw as BufferSource,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    usage,
-  );
-}
-
-/**
- * Instantiates a Protocol v3 directional session context with independent non-extractable
- * Web Crypto keys, salts, monotonic send counters, and 256-slot receive replay windows.
- * Zeroes raw HKDF key buffers immediately after import.
- */
-export async function createV3SessionContext(
-  role: HandshakeRole,
-  sessionId: Uint8Array,
-  raw: SessionKeyScheduleRaw,
-): Promise<V3SessionContext> {
-  const isInit = role === 'initiator';
-  const sendCtrlRaw = isInit ? raw.i2rCtrlKey : raw.r2iCtrlKey;
-  const recvCtrlRaw = isInit ? raw.r2iCtrlKey : raw.i2rCtrlKey;
-  const sendDataRaw = isInit ? raw.i2rDataKey : raw.r2iDataKey;
-  const recvDataRaw = isInit ? raw.r2iDataKey : raw.i2rDataKey;
-
-  const [sendCtrlKey, recvCtrlKey, sendDataKey, recvDataKey] = await Promise.all([
-    importRawAesNonExtractable(sendCtrlRaw, ['encrypt']),
-    importRawAesNonExtractable(recvCtrlRaw, ['decrypt']),
-    importRawAesNonExtractable(sendDataRaw, ['encrypt']),
-    importRawAesNonExtractable(recvDataRaw, ['decrypt']),
-  ]);
-
-  const sendCtrlSalt = (isInit ? raw.i2rCtrlIvSalt : raw.r2iCtrlIvSalt).slice();
-  const recvCtrlSalt = (isInit ? raw.r2iCtrlIvSalt : raw.i2rCtrlIvSalt).slice();
-  const sendDataSalt = (isInit ? raw.i2rDataIvSalt : raw.r2iDataIvSalt).slice();
-  const recvDataSalt = (isInit ? raw.r2iDataIvSalt : raw.i2rDataIvSalt).slice();
-
-  clearBytes(raw.i2rCtrlKey);
-  clearBytes(raw.r2iCtrlKey);
-  clearBytes(raw.i2rDataKey);
-  clearBytes(raw.r2iDataKey);
-
-  return {
-    role,
-    sessionId: sessionId.slice(),
-    sendDir: isInit ? DIR_I2R : DIR_R2I,
-    recvDir: isInit ? DIR_R2I : DIR_I2R,
-    sendCtrlKey,
-    recvCtrlKey,
-    sendDataKey,
-    recvDataKey,
-    sendCtrlSalt,
-    recvCtrlSalt,
-    sendDataSalt,
-    recvDataSalt,
-    sendCtrlSeq: new SeqCounter(),
-    sendDataSeq: new SeqCounter(),
-    recvCtrlReplay: new ReplayWindow(),
-    recvDataReplay: new ReplayWindow(),
-  };
-}
-
-export function destroyV3SessionContext(ctx: V3SessionContext): void {
-  clearBytes(ctx.sessionId);
-  clearBytes(ctx.sendCtrlSalt);
-  clearBytes(ctx.recvCtrlSalt);
-  clearBytes(ctx.sendDataSalt);
-  clearBytes(ctx.recvDataSalt);
-  ctx.recvCtrlReplay.reset();
-  ctx.recvDataReplay.reset();
-}
-
-export async function encryptControlV3(
-  ctx: V3SessionContext,
-  message: ControlMessage,
-): Promise<V3ControlEnvelope> {
-  const seq = ctx.sendCtrlSeq.allocate();
-  const iv = buildDirectionalIv(ctx.sendCtrlSalt, seq);
-  const aad = buildCtrlAad(ctx.sessionId, ctx.sendDir, seq);
-  const plain = TEXT_ENCODER.encode(JSON.stringify(message));
-  const ct = await aesGcmEncrypt(ctx.sendCtrlKey, iv, plain, aad);
-  return {
-    _nb3: {
-      s: seq,
-      ct: toBase64Url(ct),
-    },
-  };
-}
-
-export async function decryptControlV3(
-  ctx: V3SessionContext,
-  envelope: V3ControlEnvelope,
-): Promise<ControlMessage> {
-  const seq = envelope?._nb3?.s;
-  const ctB64 = envelope?._nb3?.ct;
-  if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0 || typeof ctB64 !== 'string') {
-    throw new Error('Invalid v3 control envelope');
-  }
-  if (!ctx.recvCtrlReplay.canAccept(seq)) {
-    throw new Error('Replayed or out-of-window v3 control message');
-  }
-  const iv = buildDirectionalIv(ctx.recvCtrlSalt, seq);
-  const aad = buildCtrlAad(ctx.sessionId, ctx.recvDir, seq);
-  const plain = await aesGcmDecrypt(ctx.recvCtrlKey, iv, fromBase64Url(ctB64), aad);
-  // Advance replay window ONLY after AES-GCM tag verification passes.
-  if (!ctx.recvCtrlReplay.markAccepted(seq)) {
-    throw new Error('Duplicate v3 control sequence');
-  }
-  return JSON.parse(TEXT_DECODER.decode(plain)) as ControlMessage;
-}
-
-export async function encryptChunkV3(
-  ctx: V3SessionContext,
-  transferId: string,
-  chunkIndex: number,
-  plain: Uint8Array,
-): Promise<Uint8Array> {
-  const seq = ctx.sendDataSeq.allocate();
-  const iv = buildDirectionalIv(ctx.sendDataSalt, seq);
-  const aad = buildDataAad(ctx.sessionId, ctx.sendDir, seq, transferId, chunkIndex);
-  const ct = await aesGcmEncrypt(ctx.sendDataKey, iv, plain, aad);
-  return packBinaryChunkV3(transferId, chunkIndex, seq, ct);
-}
-
-export async function decryptChunkV3(
-  ctx: V3SessionContext,
-  packet: Uint8Array,
-): Promise<{ id: string; idx: number; plain: Uint8Array }> {
-  const unpacked = unpackBinaryChunkV3(packet);
-  if (!ctx.recvDataReplay.canAccept(unpacked.seq)) {
-    throw new Error('Replayed or out-of-window v3 chunk');
-  }
-  const iv = buildDirectionalIv(ctx.recvDataSalt, unpacked.seq);
-  const aad = buildDataAad(ctx.sessionId, ctx.recvDir, unpacked.seq, unpacked.id, unpacked.idx);
-  const plain = await aesGcmDecrypt(ctx.recvDataKey, iv, unpacked.ct, aad);
-  if (!ctx.recvDataReplay.markAccepted(unpacked.seq)) {
-    throw new Error('Duplicate v3 chunk sequence');
-  }
-  return { id: unpacked.id, idx: unpacked.idx, plain };
-}
-
 

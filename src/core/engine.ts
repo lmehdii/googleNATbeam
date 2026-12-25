@@ -8,6 +8,8 @@ import {
   UI_PROGRESS_THROTTLE_MS,
   buildRtcConfig,
   canProcessBinaryChunk,
+  canProcessControlMessage,
+  canonicalPeerKeyBindingPayloadV3,
   canonicalHostPayload,
   canonicalizeWssUrl,
   computeChunkSize,
@@ -18,7 +20,6 @@ import {
   formatBytes,
   formatEta,
   formatSpeed,
-  fromBase64Url,
   generateOfferId,
   generatePeerId,
   generateRoomCode,
@@ -27,50 +28,33 @@ import {
   isHostControlKind,
   mergeTrackers,
   normalizeRoomCode,
+  packBinaryChunk,
   resolveHostTieBreaker,
   sanitizeFileName,
   shouldReplaceDuplicatePeer,
   sortTrackersByStatusAndLatency,
   toBase64Url,
+  unpackBinaryChunk,
   validateFileOffer,
 } from './protocol';
 import {
-  PROTOCOL_V3_FRAME_MAGIC,
-  PROTOCOL_V3_SUITE,
-  PROTOCOL_V3_VERSION,
-  buildSignaturePayload,
-  canProcessV3Control,
-  compareRoleOrder,
-  computeKeyConfirmMac,
-  computeSessionIdV3,
-  computeTranscriptHash,
-  constantTimeEqual,
-  deriveSasV3,
-  deriveSessionKeySchedule,
-  validateUncompressedP256Point,
-  type HandshakeRole,
-  type V3SessionState,
-} from './protocolV3';
-import {
-  createV3SessionContext,
-  decryptChunkV3,
   decryptControlMessage,
-  decryptControlV3,
   deriveEcdhSharedX32,
   deriveInfoHashBinary,
-  destroyV3SessionContext,
-  encryptChunkV3,
+  derivePairSessionKeysV3,
+  decryptSessionDataChunk,
+  encryptSessionDataChunk,
   encryptControlMessage,
-  encryptControlV3,
   generateEcdhKeypair,
   generateIdentityKeypair,
+  importEcdsaPublicKeyB64u,
   generateRoomKeyB64u,
   importAes256Key,
   signPayloadBytes,
   verifyPayloadBytes,
   type EcdhKeyPair,
+  type PairSessionKeysV3,
   type IdentityKeyPair,
-  type V3SessionContext,
 } from './crypto';
 import { Sha256 } from './sha256';
 import {
@@ -103,7 +87,6 @@ import type {
   TrackerEntry,
   TrackerStatus,
   TransferItem,
-  V3ControlEnvelope,
 } from './types';
 
 const HEARTBEAT_INTERVAL_MS = 8000;
@@ -125,7 +108,6 @@ interface IncomingRecord {
   hasDone: boolean;
   total: number;
   chunks: Array<Uint8Array | null>;
-  receivedMask: Uint8Array;
   hasher: Sha256;
   nextHashIdx: number;
   got: number;
@@ -138,29 +120,14 @@ interface IncomingRecord {
   writable: FileSystemWritableLike | null;
   writeChain: Promise<void>;
   savedToDisk: boolean;
+  diskQueued: Set<number>;
+  diskWritten: Set<number>;
 }
 
 interface ActiveSendRecord {
   id: string;
   cancelled: boolean;
   peerIds: Set<string>;
-}
-
-interface PeerHandshakeTemp {
-  localEcdh: EcdhKeyPair;
-  localNonce: Uint8Array;
-  remoteNonce?: Uint8Array;
-  remoteIdPub?: Uint8Array;
-  remoteEcdhPub?: Uint8Array;
-  remoteIsHost?: boolean;
-  remoteCreatedAt?: number;
-  remoteHasRoomKey?: boolean;
-  role?: HandshakeRole;
-  sessionId?: Uint8Array;
-  transcriptHash?: Uint8Array;
-  expectedRemoteMac?: Uint8Array;
-  pendingCtx?: V3SessionContext;
-  pendingSas?: { words: string[]; code: string };
 }
 
 interface PeerConnectionRecord extends PeerInfo {
@@ -173,9 +140,14 @@ interface PeerConnectionRecord extends PeerInfo {
   connectedAt: number;
   lastPingSentAt: number;
   lastHostSeq: number;
-  v3State: V3SessionState;
-  v3Ctx: V3SessionContext | null;
-  hs: PeerHandshakeTemp | null;
+  localEcdhKeypair: EcdhKeyPair | null;
+  localEcdhNonce: string;
+  localHandshakePromise: Promise<void> | null;
+  sessionKeys: PairSessionKeysV3 | null;
+  sessionConfirmSent: boolean;
+  sessionConfirmReceived: boolean;
+  securityReady: boolean;
+  controlSendChain: Promise<void>;
 }
 
 export interface EngineSnapshot {
@@ -184,7 +156,6 @@ export interface EngineSnapshot {
   hostPub: string;
   hostFp: string;
   sasWords: string[];
-  sasCode: string;
   isHost: boolean;
   sessionClosed: boolean;
   blockedReason: BlockedReason;
@@ -259,8 +230,8 @@ export class NatBeamEngine {
   private room = '';
   private keyRaw = '';
   private aesKey: CryptoKey | null = null;
-  private roomKeyBytes: Uint8Array | null = null;
   private identity: IdentityKeyPair | null = null;
+  private hostIdentityPersistenceAvailable = true;
   private pinnedHostPub = '';
   private pinnedHostFp = '';
   private hostSeq = 0;
@@ -377,8 +348,9 @@ export class NatBeamEngine {
         connectedAt: _cat,
         lastPingSentAt: _lp,
         lastHostSeq: _lhs,
-        v3Ctx: _ctx,
-        hs: _hs,
+        localEcdhKeypair: _le,
+        sessionKeys: _keys,
+        controlSendChain: _sendChain,
         ...info
       }) => info,
     );
@@ -399,7 +371,6 @@ export class NatBeamEngine {
       hostPub: activeHostPub,
       hostFp: activeHostFp,
       sasWords: primaryPeer?.sasWords ?? [],
-      sasCode: primaryPeer?.sasCode ?? '',
       isHost: this.isHost,
       sessionClosed: this.sessionClosed,
       blockedReason: this.blockedReason,
@@ -481,22 +452,48 @@ export class NatBeamEngine {
     this.room = normalizeRoomCode(roomCode || generateRoomCode());
     this.keyRaw = keyB64u?.trim() || generateRoomKeyB64u();
 
-    // Purge any legacy exportable JWK stored by older builds; generate fresh non-extractable ECDSA identity in RAM.
-    loadPersistedHostIdentity();
+    // Load or generate an ECDSA P-256 identity. Private CryptoKeys are non-extractable;
+    // persistent host keys are structured-cloned into IndexedDB, never serialized as JWK.
+    this.hostIdentityPersistenceAvailable = true;
     try {
-      this.identity = await generateIdentityKeypair();
-      if (this.isHost) {
-        this.hostSeq = 0;
+      const saved = this.isHost ? await loadPersistedHostIdentity() : null;
+      if (saved && saved.room === this.room) {
+        this.identity = {
+          privateKey: saved.privateKey,
+          publicKey: await importEcdsaPublicKeyB64u(saved.pubB64u),
+          pubB64u: saved.pubB64u,
+        };
+        this.hostSeq = Math.max(this.hostSeq, saved.seq);
+      } else {
+        this.identity = await generateIdentityKeypair();
+        if (this.isHost) this.hostSeq = 0;
       }
-    } catch {
-      this.identity = null;
+
+    } catch (identityError) {
+      // Do not serialize private key material into JS-readable storage. If durable
+      // structured-clone storage is unavailable, keep a non-extractable identity
+      // in memory for this session and clearly warn that it will not survive reload.
+      this.identity = await generateIdentityKeypair().catch(() => null);
+      if (this.isHost) this.hostIdentityPersistenceAvailable = false;
+      this.notice = {
+        id: generateUuid(), tone: 'warn', title: 'Device identity is temporary',
+        message: identityError instanceof Error ? identityError.message : 'Secure browser identity storage is unavailable. The host identity will be lost when this tab closes.',
+      };
     }
 
     if (this.isHost) {
       this.pinnedHostPub = this.identity?.pubB64u ?? '';
       this.pinnedHostFp = computeHostFingerprintB64u(this.pinnedHostPub);
       persistHostRoom(this.room);
-      this.persistCurrentHostIdentity();
+      try {
+        await this.persistCurrentHostIdentity();
+      } catch (error) {
+        this.hostIdentityPersistenceAvailable = false;
+        this.notice = {
+          id: generateUuid(), tone: 'warn', title: 'Host identity will not persist',
+          message: error instanceof Error ? error.message : 'Secure browser identity storage is unavailable. This host identity lasts only for this tab session.',
+        };
+      }
     } else {
       const rawPin = pinnedHostPubOrFp?.trim() || '';
       if (rawPin && rawPin.length > 32) {
@@ -507,7 +504,7 @@ export class NatBeamEngine {
         this.pinnedHostFp = rawPin;
       }
       persistHostRoom(null);
-      persistHostIdentity(null);
+      void persistHostIdentity(null).catch(() => undefined);
     }
 
     this.updateAddressBar();
@@ -515,10 +512,8 @@ export class NatBeamEngine {
     this.emit();
 
     try {
-      this.roomKeyBytes = fromBase64Url(this.keyRaw);
       this.aesKey = await importAes256Key(this.keyRaw);
     } catch (err) {
-      this.roomKeyBytes = null;
       this.aesKey = null;
       this.notice = {
         id: generateUuid(),
@@ -577,9 +572,14 @@ export class NatBeamEngine {
     });
   }
 
-  private persistCurrentHostIdentity(): void {
-    // Ephemeral non-extractable keys stay strictly in RAM; never write private JWKs to browser storage.
-    persistHostIdentity(null);
+  private async persistCurrentHostIdentity(): Promise<void> {
+    if (!this.isHost || !this.identity || !this.room || !this.hostIdentityPersistenceAvailable) return;
+    await persistHostIdentity({
+      room: this.room,
+      privateKey: this.identity.privateKey,
+      pubB64u: this.identity.pubB64u,
+      seq: this.hostSeq,
+    });
   }
 
   private openTracker(url: string, currentGen: number, infoHash: string): void {
@@ -857,7 +857,7 @@ export class NatBeamEngine {
           this.removePeer(id);
           continue;
         }
-        if (!peer.verified && now - peer.connectedAt > UNVERIFIED_TIMEOUT_MS) {
+        if (!peer.securityReady && now - peer.connectedAt > UNVERIFIED_TIMEOUT_MS) {
           this.removePeer(id);
           continue;
         }
@@ -865,8 +865,10 @@ export class NatBeamEngine {
           this.removePeer(id);
           continue;
         }
-        peer.lastPingSentAt = now;
-        void this.sendControl(peer.dc, { kind: 'ping', ts: now });
+        if (peer.securityReady) {
+          peer.lastPingSentAt = now;
+          void this.sendControl(peer.dc, { kind: 'ping', ts: now });
+        }
       }
     }, HEARTBEAT_INTERVAL_MS);
 
@@ -1044,17 +1046,13 @@ export class NatBeamEngine {
     this.pinnedHostPub = '';
     this.pinnedHostFp = '';
     this.identity = null;
-    if (this.roomKeyBytes) {
-      this.roomKeyBytes.fill(0);
-      this.roomKeyBytes = null;
-    }
     this.directSignalOut = '';
     this.directSignalStatus = '';
     this.blockedReason = '';
     this.notice = null;
     this.currentInfoHash = '';
     persistHostRoom(null);
-    persistHostIdentity(null);
+    void persistHostIdentity(null).catch(() => undefined);
     if (typeof location !== 'undefined' && (location.protocol === 'http:' || location.protocol === 'https:')) {
       try {
         history.replaceState(null, '', location.pathname);
@@ -1094,7 +1092,7 @@ export class NatBeamEngine {
   ): Promise<SignedHostFields | null> {
     if (!this.isHost || !this.identity) return null;
     this.hostSeq += 1;
-    this.persistCurrentHostIdentity();
+    await this.persistCurrentHostIdentity();
     const issuedAt = Date.now();
     const payload = canonicalHostPayload(
       kind,
@@ -1117,12 +1115,10 @@ export class NatBeamEngine {
 
   public acceptPeer(peerId: string): void {
     const peer = this.peers.get(peerId);
-    if (!peer || !this.isHost || !peer.verified || !peer.instanceId) return;
-    peer.admission = 'approved';
-    this.emit();
-    void this.buildSignedHostFields('host:approved', peer.instanceId).then((fields) => {
-      if (!fields) return;
-      return this.sendControl(peer.dc, {
+    if (!peer || !this.isHost || !peer.verified || !peer.securityReady || !peer.instanceId) return;
+    void this.buildSignedHostFields('host:approved', peer.instanceId).then(async (fields) => {
+      if (!fields || this.peers.get(peerId) !== peer || !peer.securityReady) return;
+      const sent = await this.sendControl(peer.dc, {
         kind: 'host:approved',
         name: this.settings.deviceName,
         deviceType: this.selfClient.deviceType,
@@ -1130,36 +1126,35 @@ export class NatBeamEngine {
         browser: this.selfClient.browser,
         ...fields,
       });
+      if (sent && this.peers.get(peerId) === peer) {
+        peer.admission = 'approved';
+        this.emit();
+        void this.refreshPeerStats(peerId);
+        setTimeout(() => void this.refreshPeerStats(peerId), 1000);
+      } else if (this.peers.get(peerId) === peer) {
+        this.notice = { id: generateUuid(), tone: 'error', title: 'Approval could not be sent', message: 'The secure peer connection is no longer available. Reconnect and try again.' };
+        this.emit();
+      }
     });
-    void this.refreshPeerStats(peerId);
-    setTimeout(() => void this.refreshPeerStats(peerId), 1000);
   }
 
   public declinePeer(peerId: string): void {
     const peer = this.peers.get(peerId);
     if (!peer || !this.isHost) return;
     const targetInstanceId = peer.instanceId;
-    this.peers.delete(peerId);
-    this.emit();
-    if (peer.dc.readyState === 'open' && targetInstanceId) {
+    const close = () => {
+      this.peers.delete(peerId);
+      peer.localEcdhKeypair = null;
+      peer.sessionKeys = null;
+      this.emit();
+      try { peer.dc.close(); peer.pc.close(); } catch { /* best effort */ }
+    };
+    if (peer.dc.readyState === 'open' && targetInstanceId && peer.securityReady) {
       void this.buildSignedHostFields('host:declined', targetInstanceId)
-        .then((fields) => (fields ? this.sendControl(peer.dc, { kind: 'host:declined', ...fields }) : undefined))
-        .finally(() => {
-          setTimeout(() => {
-            try {
-              peer.dc.close();
-              peer.pc.close();
-            } catch {
-              // ignore
-            }
-          }, 120);
-        });
+        .then(async (fields) => fields ? this.sendControl(peer.dc, { kind: 'host:declined', ...fields }) : false)
+        .finally(close);
     } else {
-      try {
-        peer.pc.close();
-      } catch {
-        // ignore
-      }
+      close();
     }
   }
 
@@ -1168,27 +1163,19 @@ export class NatBeamEngine {
     if (!peer || !this.isHost) return;
     const targetInstanceId = peer.instanceId;
     this.cancelTransfersForPeer(peerId);
-    this.peers.delete(peerId);
-    this.emit();
-    if (peer.dc.readyState === 'open' && targetInstanceId) {
+    const close = () => {
+      this.peers.delete(peerId);
+      peer.localEcdhKeypair = null;
+      peer.sessionKeys = null;
+      this.emit();
+      try { peer.dc.close(); peer.pc.close(); } catch { /* best effort */ }
+    };
+    if (peer.dc.readyState === 'open' && targetInstanceId && peer.securityReady) {
       void this.buildSignedHostFields('host:kicked', targetInstanceId)
-        .then((fields) => (fields ? this.sendControl(peer.dc, { kind: 'host:kicked', ...fields }) : undefined))
-        .finally(() => {
-          setTimeout(() => {
-            try {
-              peer.dc.close();
-              peer.pc.close();
-            } catch {
-              // ignore
-            }
-          }, 120);
-        });
+        .then(async (fields) => fields ? this.sendControl(peer.dc, { kind: 'host:kicked', ...fields }) : false)
+        .finally(close);
     } else {
-      try {
-        peer.pc.close();
-      } catch {
-        // ignore
-      }
+      close();
     }
   }
 
@@ -1205,7 +1192,7 @@ export class NatBeamEngine {
       sentAt: Date.now(),
     };
     for (const peer of approved) {
-      await this.sendControl(peer.dc, msg, peer);
+      await this.sendControl(peer.dc, msg);
     }
     this.notes = [
       {
@@ -1298,39 +1285,34 @@ export class NatBeamEngine {
             chunkSize,
             senderName: this.settings.deviceName,
           },
-          peer,
         );
       }
 
-      // Compute full SHA-256 independently of peer availability so one peer disconnecting
-      // can never corrupt the checksum sent to other recipients.
-      const hasher = new Sha256();
-      const startedAt = Date.now();
-      let lastUiAt = 0;
-      const fileHashPromise = (async (): Promise<string> => {
-        for (let index = 0; index < totalChunks; index++) {
-          if (sendState.cancelled) return '';
-          const start = index * chunkSize;
-          const end = Math.min(file.size, start + chunkSize);
-          const plain = new Uint8Array(await file.slice(start, end).arrayBuffer());
-          hasher.update(plain);
+      // Hash independently of recipient availability, but concurrently with the
+      // sends so checksum calculation does not delay the first transmitted chunk.
+      const sourceSha256Promise = (async () => {
+        const hasher = new Sha256();
+        for (let offset = 0; offset < file.size; offset += 1024 * 1024) {
+          const bytes = new Uint8Array(await file.slice(offset, Math.min(file.size, offset + 1024 * 1024)).arrayBuffer());
+          hasher.update(bytes);
         }
         return hasher.digestHex();
       })();
+      const startedAt = Date.now();
+      let lastUiAt = 0;
+      let sentAnyOverall = false;
 
       // Per-peer independent send loops prevent one slow peer from stalling faster peers.
-      const primaryPid = Array.from(targetIds)[0];
       const sendToPeer = async (pid: string): Promise<boolean> => {
         const peer = this.peers.get(pid);
-        if (!peer || peer.admission !== 'approved' || !peer.v3Ctx || peer.dc.readyState !== 'open') return false;
-        const v3Ctx = peer.v3Ctx;
-        const isProgressOwner = pid === primaryPid;
+        if (!peer || !peer.securityReady || peer.admission !== 'approved' || peer.dc.readyState !== 'open') return false;
+        if (!peer.sessionKeys) return false;
         let peerSentAny = false;
 
         for (let base = 0; base < totalChunks; base += ENCRYPT_PIPELINE_DEPTH) {
           if (sendState.cancelled) break;
           const batchCount = Math.min(ENCRYPT_PIPELINE_DEPTH, totalChunks - base);
-          const tasks: Array<Promise<{ index: number; end: number; packet: Uint8Array }>> = [];
+          const tasks: Array<Promise<{ index: number; end: number; plain: Uint8Array; packet: Uint8Array }>> = [];
 
           for (let k = 0; k < batchCount; k++) {
             const index = base + k;
@@ -1342,8 +1324,15 @@ export class NatBeamEngine {
                 .arrayBuffer()
                 .then(async (ab) => {
                   const plain = new Uint8Array(ab);
-                  const packet = await encryptChunkV3(v3Ctx, id, index, plain);
-                  return { index, end, packet };
+                  if (!peer.sessionKeys) throw new Error('Pairwise session is not established');
+                  const encrypted = await encryptSessionDataChunk(
+                    peer.sessionKeys.sendDataKey,
+                    peer.sessionKeys.sendDataNonces,
+                    id,
+                    index,
+                    plain,
+                  );
+                  return { index, end, plain, packet: packBinaryChunk(id, index, encrypted.iv, encrypted.ciphertext) };
                 }),
             );
           }
@@ -1368,7 +1357,7 @@ export class NatBeamEngine {
             }
           }
 
-          if (isProgressOwner && lastEnd > 0) {
+          if (lastEnd > 0) {
             const now = Date.now();
             if (base + batchCount >= totalChunks || now - lastUiAt >= UI_PROGRESS_THROTTLE_MS) {
               lastUiAt = now;
@@ -1402,8 +1391,7 @@ export class NatBeamEngine {
       };
 
       const peerResults = await Promise.all(Array.from(sendState.peerIds).map((pid) => sendToPeer(pid)));
-      const sentAnyOverall = peerResults.some(Boolean);
-      const sha = await fileHashPromise;
+      sentAnyOverall = peerResults.some(Boolean);
 
       if (!sendState.cancelled && this.activeSends.has(id)) {
         if (totalChunks > 0 && !sentAnyOverall) {
@@ -1411,11 +1399,15 @@ export class NatBeamEngine {
           this.updateTransferStatus(id, 'failed', `${formatBytes(file.size)} · Peer disconnected`, 0, false);
           return;
         }
-        if (sendState.cancelled || !sha) return;
+        const sha = await sourceSha256Promise;
+        if (sendState.cancelled) return;
         for (const pid of Array.from(sendState.peerIds)) {
           const peer = this.peers.get(pid);
           if (peer && peer.admission === 'approved' && peer.dc.readyState === 'open') {
-            await this.sendControl(peer.dc, { kind: 'file:done', id, sha256: sha }, peer);
+            await this.sendControl(
+              peer.dc,
+              { kind: 'file:done', id, sha256: sha },
+                );
           }
         }
         if (!sendState.cancelled && this.activeSends.has(id)) {
@@ -1427,7 +1419,7 @@ export class NatBeamEngine {
       for (const pid of Array.from(sendState.peerIds)) {
         const peer = this.peers.get(pid);
         if (peer && peer.admission === 'approved' && peer.dc.readyState === 'open') {
-          void this.sendControl(peer.dc, { kind: 'file:cancel', id }, peer);
+          void this.sendControl(peer.dc, { kind: 'file:cancel', id });
         }
       }
       const message = err instanceof Error ? err.message : 'Transfer error';
@@ -1444,7 +1436,7 @@ export class NatBeamEngine {
         for (const pid of sendState.peerIds) {
           const peer = this.peers.get(pid);
           if (peer && peer.admission === 'approved' && peer.dc.readyState === 'open') {
-            void this.sendControl(peer.dc, { kind: 'file:cancel', id }, peer);
+            void this.sendControl(peer.dc, { kind: 'file:cancel', id });
           }
         }
       }
@@ -1473,7 +1465,7 @@ export class NatBeamEngine {
       if (!fromRemote) {
         const peer = this.peers.get(rec.peerId);
         if (peer && peer.dc.readyState === 'open') {
-          void this.sendControl(peer.dc, { kind: 'file:cancel', id }, peer);
+          void this.sendControl(peer.dc, { kind: 'file:cancel', id });
         }
       }
       this.updateTransferStatus(
@@ -1575,24 +1567,73 @@ export class NatBeamEngine {
       const writable = await handle.createWritable({ keepExistingData: false });
       rec.writable = writable;
       rec.savedToDisk = true;
-      // Flush any chunks already buffered in RAM directly to disk and free them.
-      for (let i = 0; i < rec.chunks.length; i++) {
+      // Only flush chunks already incorporated into the ordered SHA-256 stream.
+      // Out-of-order chunks remain buffered until the missing earlier chunk arrives.
+      const flush: Array<{ index: number; chunk: Uint8Array }> = [];
+      for (let i = 0; i < rec.nextHashIdx; i++) {
         const chunk = rec.chunks[i];
-        if (!chunk) continue;
-        const pos = i * rec.chunkSize;
-        rec.writeChain = rec.writeChain.then(() =>
-          writable.write({ type: 'write', position: pos, data: chunk }),
-        );
-        rec.chunks[i] = null;
+        if (chunk && !rec.diskQueued.has(i) && !rec.diskWritten.has(i)) {
+          flush.push({ index: i, chunk });
+          this.queueIncomingDiskWrite(rec, i, chunk);
+        }
       }
       await rec.writeChain;
+      for (const { index, chunk } of flush) {
+        if (rec.chunks[index] === chunk) rec.chunks[index] = null;
+      }
       this.emit();
       return true;
-    } catch {
+    } catch (error) {
+      // If any bytes were committed to the temporary disk target, chunks may have
+      // been released from memory. We cannot safely fall back to a Blob without
+      // re-reading that file, so fail the transfer instead of fabricating recovery.
+      const hasPersistedData = rec.diskWritten.size > 0;
+      try { await rec.writable?.abort?.(); } catch { /* best effort */ }
       rec.writable = null;
       rec.savedToDisk = false;
+      rec.diskQueued.clear();
+      if (hasPersistedData) {
+        rec.cancelled = true;
+        this.incoming.delete(id);
+        rec.chunks.length = 0;
+        this.updateTransferStatus(
+          id,
+          'failed',
+          `${formatBytes(rec.size)} · Disk write failed; ask sender to retry`,
+          0,
+          false,
+        );
+        const peer = this.peers.get(rec.peerId);
+        if (peer?.securityReady && peer.dc.readyState === 'open') {
+          void this.sendControl(peer.dc, { kind: 'file:cancel', id });
+        }
+      } else {
+        // No chunk was persisted/released; the memory-backed transfer is intact.
+        rec.diskWritten.clear();
+        rec.writeChain = Promise.resolve();
+      }
+      this.notice = {
+        id: generateUuid(), tone: 'error', title: 'Could not save directly to disk',
+        message: error instanceof Error ? error.message : 'The destination could not be written.',
+      };
+      this.emit();
       return false;
     }
+  }
+
+  private queueIncomingDiskWrite(rec: IncomingRecord, index: number, chunk: Uint8Array): void {
+    if (!rec.writable || rec.diskQueued.has(index) || rec.diskWritten.has(index)) return;
+    rec.diskQueued.add(index);
+    const target = rec.writable;
+    rec.writeChain = rec.writeChain.then(async () => {
+      await target.write({ type: 'write', position: index * rec.chunkSize, data: chunk });
+      rec.diskQueued.delete(index);
+      rec.diskWritten.add(index);
+      if (rec.chunks[index] === chunk) rec.chunks[index] = null;
+    }).catch((error) => {
+      rec.diskQueued.delete(index);
+      throw error;
+    });
   }
 
   public clearFinishedTransfers(): void {
@@ -1631,9 +1672,8 @@ export class NatBeamEngine {
         this.identity = await generateIdentityKeypair();
       }
       this.pinnedHostPub = this.identity.pubB64u;
-      this.pinnedHostFp = computeHostFingerprintB64u(this.identity.pubB64u);
       persistHostRoom(this.room);
-      this.persistCurrentHostIdentity();
+      await this.persistCurrentHostIdentity();
 
       const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
       this.manualPc = pc;
@@ -1673,13 +1713,12 @@ export class NatBeamEngine {
         this.isHost = false;
         this.blockedReason = '';
         persistHostRoom(null);
-        persistHostIdentity(null);
+        void persistHostIdentity(null).catch(() => undefined);
 
         // Adopt room, encryption key, and pinned host identity directly from NB1 offer.
         if (parsed.room) this.room = parsed.room;
         if (parsed.key) {
           this.keyRaw = parsed.key;
-          this.roomKeyBytes = fromBase64Url(parsed.key);
           this.aesKey = await importAes256Key(parsed.key);
         }
         if (parsed.hostPub) {
@@ -1687,6 +1726,7 @@ export class NatBeamEngine {
           this.pinnedHostFp = computeHostFingerprintB64u(parsed.hostPub);
         }
         this.identity = await generateIdentityKeypair();
+
         this.updateAddressBar();
 
         const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
@@ -1743,7 +1783,7 @@ export class NatBeamEngine {
 
   private getApprovedPeers(): PeerConnectionRecord[] {
     return Array.from(this.peers.values()).filter(
-      (p) => p.verified && p.admission === 'approved' && p.dc.readyState === 'open',
+      (p) => p.verified && p.securityReady && p.admission === 'approved' && p.dc.readyState === 'open',
     );
   }
 
@@ -1759,15 +1799,10 @@ export class NatBeamEngine {
     const peer = this.peers.get(remoteId);
     if (!peer) return;
     this.cancelTransfersForPeer(remoteId);
+    peer.localEcdhKeypair = null;
+    peer.sessionKeys = null;
+    peer.localEcdhNonce = '';
     this.peers.delete(remoteId);
-    if (peer.v3Ctx) {
-      destroyV3SessionContext(peer.v3Ctx);
-      peer.v3Ctx = null;
-    }
-    if (peer.hs?.pendingCtx) {
-      destroyV3SessionContext(peer.hs.pendingCtx);
-    }
-    peer.hs = null;
     try {
       peer.dc.onclose = null;
       peer.dc.close();
@@ -1866,9 +1901,7 @@ export class NatBeamEngine {
         return;
       }
       const now = Date.now();
-      const localEcdh = await generateEcdhKeypair();
-      const localNonce = getRandomBytes(32);
-      const peerRecord: PeerConnectionRecord = {
+      this.peers.set(sessionId, {
         id: sessionId,
         instanceId: '',
         trackerPeerId: meta.trackerPeerId,
@@ -1891,46 +1924,62 @@ export class NatBeamEngine {
         transport: 'webrtc',
         pub: null,
         sasWords: null,
-        sasCode: null,
-        protocolVersion: PROTOCOL_V3_VERSION,
-        v3State: 'transport_connected',
-        isIpOnlyPaired: false,
+        securityReady: false,
+        securityVersion: null,
         connectedAt: now,
         lastSeenAt: now,
         lastPingSentAt: 0,
         lastHostSeq: 0,
-        v3Ctx: null,
-        hs: { localEcdh, localNonce },
-      };
-      this.peers.set(sessionId, peerRecord);
+        localEcdhKeypair: null,
+        localEcdhNonce: '',
+        localHandshakePromise: null,
+        sessionKeys: null,
+        sessionConfirmSent: false,
+        sessionConfirmReceived: false,
+        controlSendChain: Promise.resolve(),
+      });
       this.emit();
-
-      if (!this.identity) {
-        this.removePeer(sessionId);
-        return;
-      }
-      peerRecord.v3State = 'hs_init_sent';
-      await this.sendControl(
-        dc,
-        {
-          kind: 'hs:init',
-          v: PROTOCOL_V3_VERSION,
-          suite: PROTOCOL_V3_SUITE,
-          room: this.room,
-          instanceId: this.myInstanceId,
-          idPub: this.identity.pubB64u,
-          ecdhPub: localEcdh.pubB64u,
-          nonce: toBase64Url(localNonce),
-          isHost: this.isHost,
-          createdAt: this.roomCreatedAt,
-          hasRoomKey: Boolean(this.roomKeyBytes && this.roomKeyBytes.byteLength === 32),
+      const localPeer = this.peers.get(sessionId);
+      if (!localPeer || !this.identity || !this.aesKey) return;
+      // Publish the promise synchronously before the first await. The first remote
+      // message can arrive immediately after DataChannel open; the receive queue waits
+      // for this exact initialization/send sequence before validating a remote hello.
+      localPeer.localHandshakePromise = (async () => {
+        const localEcdh = await generateEcdhKeypair();
+        const localNonce = toBase64Url(getRandomBytes(32));
+        localPeer.localEcdhKeypair = localEcdh;
+        localPeer.localEcdhNonce = localNonce;
+        const ecdhSig = await signPayloadBytes(
+          this.identity!.privateKey,
+          canonicalPeerKeyBindingPayloadV3(this.room, this.identity!.pubB64u, localEcdh.pubB64u, localNonce),
+        );
+        const sent = await this.sendControl(dc, {
+          kind: 'hello',
           name: this.settings.deviceName,
           deviceType: this.selfClient.deviceType,
           os: this.selfClient.os,
           browser: this.selfClient.browser,
-        },
-        peerRecord,
-      );
+          isHost: this.isHost,
+          createdAt: this.roomCreatedAt,
+          instanceId: this.myInstanceId,
+          pub: this.identity!.pubB64u,
+          protocolVersion: 3,
+          ecdhPub: localEcdh.pubB64u,
+          ecdhNonce: localNonce,
+          ecdhSig,
+        });
+        if (!sent) throw new Error('Could not send authenticated hello.');
+      })();
+      try {
+        await localPeer.localHandshakePromise;
+      } catch (error) {
+        this.notice = {
+          id: generateUuid(), tone: 'error', title: 'Secure pairing unavailable',
+          message: error instanceof Error ? error.message : 'Could not initialize authenticated key agreement.',
+        };
+        this.emit();
+        this.removePeer(sessionId);
+      }
     };
 
     dc.onclose = () => {
@@ -1939,136 +1988,90 @@ export class NatBeamEngine {
     };
 
     const earlyChunks = new Map<string, Uint8Array[]>();
-    let pendingCtrl = 0;
-
-    const finalizeV3Identity = async (
-      peer: PeerConnectionRecord,
-      remoteInstanceId: string,
-      remotePub: string,
-      remoteIsHost: boolean,
-      remoteCreatedAt: number,
-      meta: { name?: string; deviceType?: string; os?: string; browser?: string },
-      sas: { words: string[]; code: string },
-    ): Promise<boolean> => {
-      peer.name = String(meta.name || 'Remote device').slice(0, 40);
-      peer.deviceType =
-        meta.deviceType === 'mobile' || meta.deviceType === 'tablet' ? meta.deviceType : 'desktop';
-      peer.os = String(meta.os || 'Unknown OS').slice(0, 24);
-      peer.browser = String(meta.browser || 'Browser').slice(0, 24);
-      peer.remoteIsHost = remoteIsHost;
-      peer.instanceId = remoteInstanceId;
-      peer.pub = remotePub;
-      peer.sasWords = sas.words;
-      peer.sasCode = sas.code;
-      peer.verified = true;
-      peer.protocolVersion = PROTOCOL_V3_VERSION;
-      peer.v3State = 'awaiting_approval';
-
-      // Deduplicate strictly by verified instanceId.
-      this.deduplicateByInstanceId(sessionId, remoteInstanceId);
-      if (!this.peers.has(sessionId)) return false;
-
-      // Only tie-break when both claim host (never promote guest-guest!).
-      const iAmHost = resolveHostTieBreaker(
-        { isHost: this.isHost, createdAt: this.roomCreatedAt, instanceId: this.myInstanceId },
-        { isHost: remoteIsHost, createdAt: remoteCreatedAt, instanceId: remoteInstanceId },
-      );
-      if (this.isHost && !iAmHost) {
-        this.isHost = false;
-        persistHostRoom(null);
-        persistHostIdentity(null);
-      }
-
-      // Drop guest-to-guest connections in multi-peer rooms so guests talk only to Host.
-      if (!this.isHost && !peer.remoteIsHost) {
-        this.removePeer(sessionId);
-        return false;
-      }
-
-      // Verify host identity against pinned full pubkey (&h=) or compact fingerprint (&hf=).
-      const remoteFp = computeHostFingerprintB64u(remotePub);
-      const pubMismatch = this.pinnedHostPub && remotePub !== this.pinnedHostPub;
-      const fpMismatch = this.pinnedHostFp && remoteFp !== this.pinnedHostFp;
-      if (!this.isHost && peer.remoteIsHost && (pubMismatch || fpMismatch)) {
-        this.notice = {
-          id: generateUuid(),
-          tone: 'error',
-          title: 'Host identity mismatch',
-          message: 'A peer claimed to be Host with a different cryptographic key than your invite link.',
-        };
-        this.removePeer(sessionId);
-        return false;
-      }
-
-      peer.admission = peer.admission === 'approved' ? 'approved' : 'pending';
-      this.emit();
-
-      if (this.isHost && this.settings.autoAccept && !peer.isIpOnlyPaired && peer.admission === 'pending') {
-        this.acceptPeer(sessionId);
-      }
-      return true;
+    let earlyChunkBytes = 0;
+    const maxEarlyChunkBytes = 8 * 1024 * 1024;
+    const maxEarlyChunkTransfers = 64;
+    const maxEarlyChunksPerTransfer = 128;
+    const discardEarlyChunks = (id: string) => {
+      const queued = earlyChunks.get(id);
+      if (!queued) return;
+      earlyChunks.delete(id);
+      earlyChunkBytes = Math.max(0, earlyChunkBytes - queued.reduce((sum, chunk) => sum + chunk.byteLength, 0));
     };
+    let pendingCtrl = 0;
 
     const processChunk = async (rawBytes: Uint8Array) => {
       const peer = this.peers.get(sessionId);
-      // Strict Protocol v3: require authenticated v3Ctx AND approved admission AND 0x03 frame magic.
-      if (!peer || !peer.v3Ctx || !canProcessBinaryChunk(peer.admission, peer.verified)) return;
-      if (rawBytes.byteLength < 2 || rawBytes[0] !== PROTOCOL_V3_FRAME_MAGIC) return;
+      if (!peer || !peer.securityReady || !canProcessBinaryChunk(peer.admission, peer.verified) || !this.aesKey) return;
       peer.lastSeenAt = Date.now();
-
-      let decrypted: { id: string; idx: number; plain: Uint8Array };
+      let unpacked;
       try {
-        decrypted = await decryptChunkV3(peer.v3Ctx, rawBytes);
+        unpacked = unpackBinaryChunk(rawBytes);
       } catch {
-        // Ignore replayed/spoofed frames without destroying active valid transfers unless active rec failed auth.
         return;
       }
-
-      const rec = this.incoming.get(decrypted.id);
+      const rec = this.incoming.get(unpacked.id);
       if (!rec) {
-        if (pendingCtrl > 0) {
-          const list = earlyChunks.get(decrypted.id) ?? [];
-          if (list.length < 64) {
-            list.push(rawBytes.slice());
-            earlyChunks.set(decrypted.id, list);
+        if (pendingCtrl > 0 && rawBytes.byteLength > 0 && earlyChunkBytes + rawBytes.byteLength <= maxEarlyChunkBytes) {
+          const existing = earlyChunks.get(unpacked.id);
+          if ((existing || earlyChunks.size < maxEarlyChunkTransfers) && (!existing || existing.length < maxEarlyChunksPerTransfer)) {
+            const list = existing ?? [];
+            const copy = rawBytes.slice();
+            list.push(copy);
+            earlyChunks.set(unpacked.id, list);
+            earlyChunkBytes += copy.byteLength;
           }
         }
         return;
       }
-      if (rec.cancelled || decrypted.idx < 0 || decrypted.idx >= rec.total) return;
-      if (rec.receivedMask[decrypted.idx] === 1) return; // Ignore duplicate chunk index
-      rec.receivedMask[decrypted.idx] = 1;
+      if (rec.cancelled || unpacked.idx < 0 || unpacked.idx >= rec.total) return;
 
-      const plain = decrypted.plain;
-      if (rec.nextHashIdx === decrypted.idx) {
-        rec.hasher.update(plain);
-        rec.nextHashIdx++;
-        while (rec.nextHashIdx < rec.total && rec.chunks[rec.nextHashIdx]) {
-          rec.hasher.update(rec.chunks[rec.nextHashIdx]!);
-          if (rec.writable) {
-            const flushIdx = rec.nextHashIdx;
-            const flushData = rec.chunks[flushIdx]!;
-            const pos = flushIdx * rec.chunkSize;
-            rec.writeChain = rec.writeChain.then(() =>
-              rec.writable!.write({ type: 'write', position: pos, data: flushData }),
-            );
-            rec.chunks[flushIdx] = null;
-          }
-          rec.nextHashIdx++;
+      let plain: Uint8Array;
+      try {
+        if (!peer.sessionKeys) throw new Error('Pairwise session is not established');
+        plain = await decryptSessionDataChunk(
+          peer.sessionKeys.receiveDataKey,
+          peer.sessionKeys.receiveDataReplay,
+          unpacked.id,
+          unpacked.idx,
+          unpacked.iv,
+          unpacked.ct,
+        );
+      } catch {
+        rec.cancelled = true;
+        rec.chunks.length = 0;
+        if (rec.writable) {
+          void rec.writable.abort?.().catch(() => {});
+          rec.writable = null;
         }
+        this.incoming.delete(unpacked.id);
+        this.updateTransferStatus(
+          unpacked.id,
+          'failed',
+          `${formatBytes(rec.size)} · Decryption/integrity check failed`,
+          0,
+          false,
+        );
+        return;
       }
 
-      if (rec.writable && rec.nextHashIdx > decrypted.idx) {
-        const pos = decrypted.idx * rec.chunkSize;
-        rec.writeChain = rec.writeChain.then(() =>
-          rec.writable!.write({ type: 'write', position: pos, data: plain }),
-        );
-        rec.got++;
-        rec.bytes += plain.byteLength;
-      } else if (!rec.chunks[decrypted.idx]) {
-        rec.chunks[decrypted.idx] = plain;
-        rec.got++;
-        rec.bytes += plain.byteLength;
+      if (rec.cancelled || !this.incoming.has(unpacked.id)) return;
+      // A transfer index is accepted exactly once, even if the sender re-encrypts a duplicate.
+      if (rec.chunks[unpacked.idx] || rec.diskQueued.has(unpacked.idx) || rec.diskWritten.has(unpacked.idx)) return;
+      rec.chunks[unpacked.idx] = plain;
+      rec.got++;
+      rec.bytes += plain.byteLength;
+
+      // Hash strictly in file order. Disk writes are queued only after a chunk has
+      // entered this ordered hash stream, so a slow/missing earlier chunk cannot
+      // cause later buffered bytes to be lost from the final checksum.
+      while (rec.nextHashIdx < rec.total) {
+        const nextChunk = rec.chunks[rec.nextHashIdx];
+        if (!nextChunk) break;
+        const index = rec.nextHashIdx;
+        rec.hasher.update(nextChunk);
+        rec.nextHashIdx++;
+        if (rec.writable) this.queueIncomingDiskWrite(rec, index, nextChunk);
       }
 
       const now = Date.now();
@@ -2079,7 +2082,7 @@ export class NatBeamEngine {
         const rem = Math.max(0, rec.size - rec.bytes);
         const pct = rec.size > 0 ? Math.min(100, Math.round((rec.bytes / rec.size) * 100)) : 100;
         this.upsertTransfer({
-          id: decrypted.id,
+          id: unpacked.id,
           name: rec.name,
           size: rec.size,
           mime: rec.mime,
@@ -2101,11 +2104,11 @@ export class NatBeamEngine {
 
       if (rec.got >= rec.total) {
         if (rec.hasDone || rec.sha256) {
-          await this.finalizeIncoming(decrypted.id, dc);
+          await this.finalizeIncoming(unpacked.id, dc);
         } else {
           rec.awaitingDone = true;
           this.updateTransferStatus(
-            decrypted.id,
+            unpacked.id,
             'verifying',
             `${formatBytes(rec.size)} · Verifying SHA-256`,
             100,
@@ -2115,372 +2118,82 @@ export class NatBeamEngine {
       }
     };
 
-    dc.onmessage = async (event) => {
-      const peer = this.peers.get(sessionId);
-      if (!peer) return;
-
+    let controlQueue: Promise<void> = Promise.resolve();
+    dc.onmessage = (event) => {
       const isBinary =
         event.data instanceof ArrayBuffer ||
         ArrayBuffer.isView(event.data) ||
         (typeof Blob !== 'undefined' && event.data instanceof Blob);
 
       if (isBinary) {
-        if (!peer.v3Ctx || !canProcessBinaryChunk(peer.admission, peer.verified)) return;
-        const rawBytes =
-          event.data instanceof ArrayBuffer
-            ? new Uint8Array(event.data)
-            : ArrayBuffer.isView(event.data)
-              ? new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength)
-              : new Uint8Array(await event.data.arrayBuffer());
-        await processChunk(rawBytes);
+        const rawPeer = this.peers.get(sessionId);
+        if (!rawPeer || !rawPeer.securityReady || !canProcessBinaryChunk(rawPeer.admission, rawPeer.verified)) return;
+        void (async () => {
+          const rawBytes =
+            event.data instanceof ArrayBuffer
+              ? new Uint8Array(event.data)
+              : ArrayBuffer.isView(event.data)
+                ? new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength)
+                : new Uint8Array(await (event.data as Blob).arrayBuffer());
+          await processChunk(rawBytes);
+        })().catch(() => {});
         return;
       }
 
-      let rawEnv: Partial<ControlEnvelope & V3ControlEnvelope>;
+      const rawText = String(event.data);
+      controlQueue = controlQueue.then(async () => {
+      const peer = this.peers.get(sessionId);
+      let envelope: ControlEnvelope;
       try {
-        rawEnv = JSON.parse(String(event.data)) as Partial<ControlEnvelope & V3ControlEnvelope>;
+        envelope = JSON.parse(rawText) as ControlEnvelope;
       } catch {
         return;
       }
+      if (!envelope?._wt || !this.aesKey) return;
 
       pendingCtrl++;
       try {
         let msg: ControlMessage;
-        let usedV3 = false;
-
-        if (rawEnv?._nb3) {
-          // Strict Protocol v3 envelope — requires established v3Ctx and passes replay check.
-          if (!peer.v3Ctx) return;
-          try {
-            msg = await decryptControlV3(peer.v3Ctx, rawEnv as V3ControlEnvelope);
-            usedV3 = true;
-          } catch {
-            // Do NOT fall back to room key when a v3 envelope fails auth or replay check!
-            return;
-          }
-        } else if (rawEnv?._wt && this.aesKey) {
-          // Strict no-downgrade: once v3Ctx is active, NEVER accept _wt room-key envelopes!
-          if (peer.v3Ctx || peer.v3State === 'hs_confirmed' || peer.v3State === 'awaiting_approval' || peer.v3State === 'ready') {
-            this.notice = {
-              id: generateUuid(),
-              tone: 'error',
-              title: 'Rejected downgrade attempt',
-              message: 'A peer sent a legacy room-key message after secure session setup.',
-            };
-            this.removePeer(sessionId);
-            return;
-          }
-          try {
-            msg = await decryptControlMessage(this.aesKey, rawEnv as ControlEnvelope);
-          } catch {
-            this.notice = {
-              id: generateUuid(),
-              tone: 'warn',
-              title: 'Key mismatch',
-              message: 'A peer connected with a different room key. Both devices must use the same invite link.',
-            };
-            this.emit();
-            return;
-          }
-          // Reject legacy v2 clients cleanly instead of downgrading.
-          if (msg.kind === 'hello') {
-            void this.sendControl(
-              dc,
-              { kind: 'hs:error', v: PROTOCOL_V3_VERSION, reason: 'Protocol v3 required — update this device.' },
-              peer,
-            );
-            this.notice = {
-              id: generateUuid(),
-              tone: 'warn',
-              title: 'Update required',
-              message: 'The other device uses an older NATBeam protocol. Update both devices to connect securely.',
-            };
-            this.removePeer(sessionId);
-            return;
-          }
-        } else {
-          return;
-        }
-
-        if (!canProcessV3Control(peer.v3State, msg.kind)) return;
-        peer.lastSeenAt = Date.now();
-
-        if (msg.kind === 'hs:error') {
+        try {
+          // The room key is used only for the initial hello. After a pairwise key exists,
+          // decryption is fail-closed: never retry with the shared room capability.
+          msg = peer?.sessionKeys
+            ? await decryptControlMessage(
+                peer.sessionKeys.receiveControlKey,
+                envelope,
+                peer.sessionKeys.receiveControlReplay,
+              )
+            : await decryptControlMessage(this.aesKey, envelope);
+        } catch {
           this.notice = {
             id: generateUuid(),
             tone: 'warn',
-            title: 'Connection incompatible',
-            message: String(msg.reason || 'Peer rejected Protocol v3 handshake.'),
+            title: 'Key mismatch',
+            message: 'A peer connected with a different room key. Both devices must use the same invite link.',
           };
-          this.removePeer(sessionId);
+          this.emit();
           return;
         }
 
-        if (msg.kind === 'hs:init' && !usedV3) {
-          if (
-            msg.v !== PROTOCOL_V3_VERSION ||
-            msg.suite !== PROTOCOL_V3_SUITE ||
-            normalizeRoomCode(msg.room || '') !== this.room ||
-            !msg.hasRoomKey ||
-            !this.roomKeyBytes ||
-            !this.identity ||
-            !peer.hs
-          ) {
-            this.removePeer(sessionId);
+        if (msg.kind === 'hello' && peer?.localHandshakePromise) {
+          try {
+            await peer.localHandshakePromise;
+          } catch {
             return;
           }
-          const remoteInstanceId = String(msg.instanceId || '').trim();
-          if (!remoteInstanceId || remoteInstanceId === this.myInstanceId) {
-            this.removePeer(sessionId);
-            return;
-          }
-          const remoteIdPub = fromBase64Url(msg.idPub);
-          const remoteEcdhPub = fromBase64Url(msg.ecdhPub);
-          const remoteNonce = fromBase64Url(msg.nonce);
-          if (
-            !validateUncompressedP256Point(remoteIdPub) ||
-            !validateUncompressedP256Point(remoteEcdhPub) ||
-            remoteNonce.byteLength !== 32
-          ) {
-            this.removePeer(sessionId);
-            return;
-          }
-
-          peer.hs.remoteNonce = remoteNonce;
-          peer.hs.remoteIdPub = remoteIdPub;
-          peer.hs.remoteEcdhPub = remoteEcdhPub;
-          peer.hs.remoteIsHost = Boolean(msg.isHost);
-          peer.hs.remoteCreatedAt = Number(msg.createdAt || Date.now());
-          peer.hs.remoteHasRoomKey = true;
-          peer.instanceId = remoteInstanceId;
-          peer.name = String(msg.name || 'Remote device').slice(0, 40);
-          peer.deviceType =
-            msg.deviceType === 'mobile' || msg.deviceType === 'tablet' ? msg.deviceType : 'desktop';
-          peer.os = String(msg.os || 'Unknown OS').slice(0, 24);
-          peer.browser = String(msg.browser || 'Browser').slice(0, 24);
-
-          const myRole = compareRoleOrder(this.myInstanceId, remoteInstanceId);
-          peer.hs.role = myRole;
-
-          if (myRole === 'responder') {
-            const sessionIdBytes = computeSessionIdV3(this.room, remoteNonce, peer.hs.localNonce);
-            const tHash = computeTranscriptHash({
-              roomCode: this.room,
-              sessionId: sessionIdBytes,
-              transport: 'webrtc',
-              initiatorInstanceId: remoteInstanceId,
-              responderInstanceId: this.myInstanceId,
-              initiatorIdPub: remoteIdPub,
-              responderIdPub: fromBase64Url(this.identity.pubB64u),
-              initiatorEcdhPub: remoteEcdhPub,
-              responderEcdhPub: fromBase64Url(peer.hs.localEcdh.pubB64u),
-              initiatorNonce: remoteNonce,
-              responderNonce: peer.hs.localNonce,
-              initiatorIsHost: Boolean(msg.isHost),
-              responderIsHost: this.isHost,
-              hasRoomKey: true,
-            });
-            const sharedX = await deriveEcdhSharedX32(peer.hs.localEcdh.privateKey, msg.ecdhPub);
-            const schedule = deriveSessionKeySchedule(sharedX, tHash, this.roomKeyBytes);
-            const sas = deriveSasV3(schedule.sasSecret, tHash);
-            const respMac = computeKeyConfirmMac('responder', schedule.confirmRespKey, tHash);
-            const expectedInitMac = computeKeyConfirmMac('initiator', schedule.confirmInitKey, tHash);
-            const respSig = await signPayloadBytes(
-              this.identity.privateKey,
-              buildSignaturePayload('responder', tHash),
-            );
-            const pendingCtx = await createV3SessionContext('responder', sessionIdBytes, schedule);
-
-            peer.hs.sessionId = sessionIdBytes;
-            peer.hs.transcriptHash = tHash;
-            peer.hs.expectedRemoteMac = expectedInitMac;
-            peer.hs.pendingCtx = pendingCtx;
-            peer.hs.pendingSas = { words: sas.words, code: sas.code };
-            peer.v3State = 'hs_resp_sent';
-
-            await this.sendControl(
-              dc,
-              {
-                kind: 'hs:resp',
-                v: PROTOCOL_V3_VERSION,
-                suite: PROTOCOL_V3_SUITE,
-                room: this.room,
-                instanceId: this.myInstanceId,
-                idPub: this.identity.pubB64u,
-                ecdhPub: peer.hs.localEcdh.pubB64u,
-                nonce: toBase64Url(peer.hs.localNonce),
-                isHost: this.isHost,
-                createdAt: this.roomCreatedAt,
-                hasRoomKey: true,
-                sig: respSig,
-                mac: toBase64Url(respMac),
-                name: this.settings.deviceName,
-                deviceType: this.selfClient.deviceType,
-                os: this.selfClient.os,
-                browser: this.selfClient.browser,
-              },
-              peer,
-            );
-          }
+        }
+        if (!peer || !canProcessControlMessage(peer.admission, peer.verified, msg.kind)) {
           return;
         }
+        // Before key agreement completes, only the room-key-protected hello is legal.
+        // Once keys exist, all subsequent messages must decrypt with their pairwise key.
+        if (!peer.sessionKeys && msg.kind !== 'hello') return;
+        if (msg.kind !== 'hello' && msg.kind !== 'session:confirm' && !peer.securityReady) return;
 
-        if (msg.kind === 'hs:resp' && !usedV3) {
-          if (
-            msg.v !== PROTOCOL_V3_VERSION ||
-            msg.suite !== PROTOCOL_V3_SUITE ||
-            normalizeRoomCode(msg.room || '') !== this.room ||
-            !msg.hasRoomKey ||
-            !this.roomKeyBytes ||
-            !this.identity ||
-            !peer.hs ||
-            peer.hs.role !== 'initiator'
-          ) {
-            this.removePeer(sessionId);
-            return;
-          }
-          const remoteInstanceId = String(msg.instanceId || '').trim();
-          const remoteIdPub = fromBase64Url(msg.idPub);
-          const remoteEcdhPub = fromBase64Url(msg.ecdhPub);
-          const remoteNonce = fromBase64Url(msg.nonce);
-          if (
-            remoteInstanceId !== peer.instanceId ||
-            !validateUncompressedP256Point(remoteIdPub) ||
-            !validateUncompressedP256Point(remoteEcdhPub) ||
-            remoteNonce.byteLength !== 32
-          ) {
-            this.removePeer(sessionId);
-            return;
-          }
-          const sessionIdBytes = computeSessionIdV3(this.room, peer.hs.localNonce, remoteNonce);
-          const tHash = computeTranscriptHash({
-            roomCode: this.room,
-            sessionId: sessionIdBytes,
-            transport: 'webrtc',
-            initiatorInstanceId: this.myInstanceId,
-            responderInstanceId: remoteInstanceId,
-            initiatorIdPub: fromBase64Url(this.identity.pubB64u),
-            responderIdPub: remoteIdPub,
-            initiatorEcdhPub: fromBase64Url(peer.hs.localEcdh.pubB64u),
-            responderEcdhPub: remoteEcdhPub,
-            initiatorNonce: peer.hs.localNonce,
-            responderNonce: remoteNonce,
-            initiatorIsHost: this.isHost,
-            responderIsHost: Boolean(msg.isHost),
-            hasRoomKey: true,
-          });
-          const sigOk = await verifyPayloadBytes(
-            msg.idPub,
-            buildSignaturePayload('responder', tHash),
-            msg.sig,
-          );
-          if (!sigOk) {
-            this.removePeer(sessionId);
-            return;
-          }
-          const sharedX = await deriveEcdhSharedX32(peer.hs.localEcdh.privateKey, msg.ecdhPub);
-          const schedule = deriveSessionKeySchedule(sharedX, tHash, this.roomKeyBytes);
-          const expectedRespMac = computeKeyConfirmMac('responder', schedule.confirmRespKey, tHash);
-          if (!constantTimeEqual(fromBase64Url(msg.mac), expectedRespMac)) {
-            this.removePeer(sessionId);
-            return;
-          }
-          const initMac = computeKeyConfirmMac('initiator', schedule.confirmInitKey, tHash);
-          const initSig = await signPayloadBytes(
-            this.identity.privateKey,
-            buildSignaturePayload('initiator', tHash),
-          );
-          const sas = deriveSasV3(schedule.sasSecret, tHash);
-          const ctx = await createV3SessionContext('initiator', sessionIdBytes, schedule);
-
-          // Send hs:confirm using room-key wrapper strictly BEFORE installing peer.v3Ctx.
-          await this.sendControl(
-            dc,
-            {
-              kind: 'hs:confirm',
-              v: PROTOCOL_V3_VERSION,
-              sig: initSig,
-              mac: toBase64Url(initMac),
-            },
-            peer,
-          );
-
-          // From this line onward, peer.v3Ctx is active — ZERO room-key fallback allowed!
-          peer.v3Ctx = ctx;
-          peer.hs = null;
-          peer.v3State = 'hs_confirmed';
-
-          await finalizeV3Identity(
-            peer,
-            remoteInstanceId,
-            msg.idPub,
-            Boolean(msg.isHost),
-            Number(msg.createdAt || Date.now()),
-            msg,
-            { words: sas.words, code: sas.code },
-          );
-          return;
-        }
-
-        if (msg.kind === 'hs:confirm' && !usedV3) {
-          if (
-            msg.v !== PROTOCOL_V3_VERSION ||
-            !peer.hs ||
-            peer.hs.role !== 'responder' ||
-            !peer.hs.pendingCtx ||
-            !peer.hs.transcriptHash ||
-            !peer.hs.remoteIdPub ||
-            !peer.hs.expectedRemoteMac ||
-            !peer.hs.pendingSas
-          ) {
-            this.removePeer(sessionId);
-            return;
-          }
-          const remotePubB64u = toBase64Url(peer.hs.remoteIdPub);
-          const sigOk = await verifyPayloadBytes(
-            remotePubB64u,
-            buildSignaturePayload('initiator', peer.hs.transcriptHash),
-            msg.sig,
-          );
-          const macOk = constantTimeEqual(fromBase64Url(msg.mac), peer.hs.expectedRemoteMac);
-          if (!sigOk || !macOk) {
-            this.removePeer(sessionId);
-            return;
-          }
-
-          const ctx = peer.hs.pendingCtx;
-          const sas = peer.hs.pendingSas;
-          const remoteInstanceId = peer.instanceId;
-          const remoteIsHost = Boolean(peer.hs.remoteIsHost);
-          const remoteCreatedAt = Number(peer.hs.remoteCreatedAt || Date.now());
-          const meta = {
-            name: peer.name,
-            deviceType: peer.deviceType,
-            os: peer.os,
-            browser: peer.browser,
-          };
-
-          peer.v3Ctx = ctx;
-          peer.hs = null;
-          peer.v3State = 'hs_confirmed';
-
-          await finalizeV3Identity(
-            peer,
-            remoteInstanceId,
-            remotePubB64u,
-            remoteIsHost,
-            remoteCreatedAt,
-            meta,
-            sas,
-          );
-          return;
-        }
-
-        // All post-handshake messages MUST arrive over the authenticated _nb3 directional channel.
-        if (!usedV3 || !peer.v3Ctx) return;
+        peer.lastSeenAt = Date.now();
 
         if (msg.kind === 'ping') {
-          void this.sendControl(dc, { kind: 'pong', ts: Number(msg.ts || Date.now()) }, peer);
+          void this.sendControl(dc, { kind: 'pong', ts: Number(msg.ts || Date.now()) });
           return;
         }
 
@@ -2495,6 +2208,131 @@ export class NatBeamEngine {
 
         if (msg.kind === 'bye') {
           this.removePeer(sessionId);
+          return;
+        }
+
+        if (msg.kind === 'hello') {
+          const remotePub = String(msg.pub || '').trim();
+          const remoteInstanceId = String(msg.instanceId || '').trim();
+          const remoteEcdhPub = String(msg.ecdhPub || '').trim();
+          const remoteNonce = String(msg.ecdhNonce || '').trim();
+          if (
+            msg.protocolVersion !== 3 || !remotePub || !remoteInstanceId || !remoteEcdhPub ||
+            !remoteNonce || !msg.ecdhSig || !this.identity || !peer.localEcdhKeypair || !peer.localEcdhNonce
+          ) {
+            this.notice = { id: generateUuid(), tone: 'warn', title: 'Incompatible or incomplete security handshake',
+              message: 'This peer does not support NATBeam security protocol v3. Update both devices before connecting.' };
+            this.emit();
+            this.removePeer(sessionId);
+            return;
+          }
+          const signatureValid = await verifyPayloadBytes(
+            remotePub,
+            canonicalPeerKeyBindingPayloadV3(this.room, remotePub, remoteEcdhPub, remoteNonce),
+            msg.ecdhSig,
+          );
+          if (!signatureValid) {
+            this.notice = { id: generateUuid(), tone: 'error', title: 'Peer identity proof failed',
+              message: 'The peer could not prove ownership of its advertised identity key.' };
+            this.emit();
+            this.removePeer(sessionId);
+            return;
+          }
+          if (peer.pub && peer.pub !== remotePub) {
+            this.removePeer(sessionId);
+            return;
+          }
+          const sharedSecret = await deriveEcdhSharedX32(peer.localEcdhKeypair.privateKey, remoteEcdhPub);
+          try {
+            peer.sessionKeys = await derivePairSessionKeysV3(
+              this.room, sharedSecret, this.identity.pubB64u, remotePub,
+              peer.localEcdhKeypair.pubB64u, remoteEcdhPub, peer.localEcdhNonce, remoteNonce,
+            );
+          } finally {
+            sharedSecret.fill(0);
+          }
+          peer.localEcdhKeypair = null;
+          peer.sasWords = peer.sessionKeys.sasWords;
+          peer.name = String(msg.name || 'Remote device').slice(0, 40);
+          peer.deviceType =
+            msg.deviceType === 'mobile' || msg.deviceType === 'tablet' ? msg.deviceType : 'desktop';
+          peer.os = String(msg.os || 'Unknown OS').slice(0, 24);
+          peer.browser = String(msg.browser || 'Browser').slice(0, 24);
+          peer.remoteIsHost = Boolean(msg.isHost);
+          peer.instanceId = remoteInstanceId;
+          peer.pub = remotePub;
+          peer.verified = true;
+          peer.securityVersion = 3;
+
+          // Deduplicate strictly by verified instanceId.
+          this.deduplicateByInstanceId(sessionId, remoteInstanceId);
+          if (!this.peers.has(sessionId)) return;
+
+          // Only tie-break when both claim host (never promote guest-guest!).
+          const iAmHost = resolveHostTieBreaker(
+            { isHost: this.isHost, createdAt: this.roomCreatedAt, instanceId: this.myInstanceId },
+            {
+              isHost: peer.remoteIsHost,
+              createdAt: Number(msg.createdAt || Date.now()),
+              instanceId: remoteInstanceId,
+            },
+          );
+          if (this.isHost && !iAmHost) {
+            this.isHost = false;
+            persistHostRoom(null);
+            void persistHostIdentity(null).catch(() => undefined);
+          }
+
+          // If neither side is host (guest-to-guest discovery in a 3+ peer room), drop silently
+          // so guests only maintain a direct P2P channel with the authenticated Host.
+          if (!this.isHost && !peer.remoteIsHost) {
+            this.removePeer(sessionId);
+            return;
+          }
+
+          // Verify host identity against either full pinned pubkey (&h=) or compact fingerprint (&hf=).
+          const remoteFp = computeHostFingerprintB64u(remotePub);
+          const pubMismatch = this.pinnedHostPub && remotePub !== this.pinnedHostPub;
+          const fpMismatch = this.pinnedHostFp && remoteFp !== this.pinnedHostFp;
+          if (!this.isHost && peer.remoteIsHost && (pubMismatch || fpMismatch)) {
+            this.notice = {
+              id: generateUuid(),
+              tone: 'error',
+              title: 'Host identity mismatch',
+              message: 'A peer claimed to be Host with a different cryptographic key than your invite link.',
+            };
+            this.removePeer(sessionId);
+            return;
+          }
+
+          peer.admission = peer.admission === 'approved' ? 'approved' : 'pending';
+          // This encrypted confirmation proves both parties derived the same transcript-bound keys.
+          if (!peer.sessionConfirmSent && peer.sessionKeys) {
+            const sent = await this.sendControl(dc, {
+              kind: 'session:confirm', transcriptHash: peer.sessionKeys.transcriptHashB64u,
+            });
+            peer.sessionConfirmSent = sent;
+          }
+          if (peer.sessionConfirmSent && peer.sessionConfirmReceived) peer.securityReady = true;
+          this.emit();
+
+          if (this.isHost && this.settings.autoAccept && peer.admission === 'pending' && peer.securityReady) {
+            this.acceptPeer(sessionId);
+          }
+          return;
+        }
+
+        if (msg.kind === 'session:confirm') {
+          if (!peer.sessionKeys || msg.transcriptHash !== peer.sessionKeys.transcriptHashB64u) {
+            this.removePeer(sessionId);
+            return;
+          }
+          peer.sessionConfirmReceived = true;
+          if (peer.sessionConfirmSent) {
+            peer.securityReady = true;
+            this.emit();
+            if (this.isHost && this.settings.autoAccept && peer.admission === 'pending') this.acceptPeer(sessionId);
+          }
           return;
         }
 
@@ -2559,7 +2397,6 @@ export class NatBeamEngine {
             peer.browser = String(msg.browser || peer.browser).slice(0, 24);
             peer.remoteIsHost = true;
             peer.admission = 'approved';
-            peer.v3State = 'ready';
             this.blockedReason = '';
             this.emit();
             void this.refreshPeerStats(sessionId);
@@ -2592,6 +2429,7 @@ export class NatBeamEngine {
 
         if (msg.kind === 'file:cancel') {
           const cid = String(msg.id || '');
+          discardEarlyChunks(cid);
           const recv = this.incoming.get(cid);
           const send = this.activeSends.get(cid);
           // Ownership check: only the owning sender/recipient may cancel a transfer.
@@ -2630,7 +2468,6 @@ export class NatBeamEngine {
             hasDone: Boolean(msg.sha256),
             total,
             chunks: new Array(total).fill(null),
-            receivedMask: new Uint8Array(total),
             hasher: new Sha256(),
             nextHashIdx: 0,
             got: 0,
@@ -2643,6 +2480,8 @@ export class NatBeamEngine {
             writable: null,
             writeChain: Promise.resolve(),
             savedToDisk: false,
+            diskQueued: new Set<number>(),
+            diskWritten: new Set<number>(),
           });
           this.upsertTransfer({
             id: msg.id,
@@ -2665,7 +2504,7 @@ export class NatBeamEngine {
           });
           const queued = earlyChunks.get(msg.id);
           if (queued) {
-            earlyChunks.delete(msg.id);
+            discardEarlyChunks(msg.id);
             for (const qRaw of queued) {
               void processChunk(qRaw);
             }
@@ -2715,8 +2554,12 @@ export class NatBeamEngine {
         }
       } finally {
         pendingCtrl = Math.max(0, pendingCtrl - 1);
-        if (pendingCtrl === 0) earlyChunks.clear();
+        if (pendingCtrl === 0) {
+          earlyChunks.clear();
+          earlyChunkBytes = 0;
+        }
       }
+      }).catch(() => {});
     };
   }
 
@@ -2727,43 +2570,21 @@ export class NatBeamEngine {
     const peer = this.peers.get(rec.peerId);
 
     try {
-      // Hash any remaining out-of-order chunks sequentially without merging into a giant RAM copy.
-      while (rec.nextHashIdx < rec.total) {
-        const chunk = rec.chunks[rec.nextHashIdx];
-        if (chunk) {
-          rec.hasher.update(chunk);
-          if (rec.writable) {
-            const pos = rec.nextHashIdx * rec.chunkSize;
-            rec.writeChain = rec.writeChain.then(() =>
-              rec.writable!.write({ type: 'write', position: pos, data: chunk }),
-            );
-            rec.chunks[rec.nextHashIdx] = null;
-          }
-        }
-        rec.nextHashIdx++;
-      }
-
-      if (rec.writable) {
-        await rec.writeChain;
-      }
+      // All chunks have arrived, so the ordered hash stream must be complete.
+      if (rec.nextHashIdx !== rec.total) throw new Error('Incomplete ordered chunk stream');
+      if (rec.writable) await rec.writeChain;
 
       const useSha = Boolean(rec.sha256);
       const computedHex = rec.hasher.digestHex();
       const verified = useSha ? computedHex === rec.sha256 : rec.bytes === rec.size;
-      if (rec.cancelled || !this.incoming.has(id)) {
-        if (rec.writable) {
-          await rec.writable.abort?.().catch(() => {});
-          rec.writable = null;
-        }
-        return;
-      }
-      this.incoming.delete(id);
+      if (rec.cancelled || !this.incoming.has(id)) return;
 
       if (!verified) {
         if (rec.writable) {
-          await rec.writable.abort?.().catch(() => {});
+          try { await rec.writable.abort?.(); } catch { /* best effort */ }
           rec.writable = null;
         }
+        this.incoming.delete(id);
         rec.chunks.length = 0;
         this.updateTransferStatus(
           id,
@@ -2775,16 +2596,17 @@ export class NatBeamEngine {
         await this.sendControl(
           dc,
           { kind: 'file:verified', id, verified: false, mode: useSha ? 'sha256' : 'gcm' },
-          peer,
         );
         return;
       }
 
-      // Commit file handle ONLY after full SHA-256 verification passes!
+      // Commit the browser destination only after both authenticated chunks and
+      // the final whole-file checksum have succeeded.
       if (rec.writable) {
         await rec.writable.close();
         rec.writable = null;
       }
+      this.incoming.delete(id);
 
       const verifyLabel = useSha ? 'SHA-256 verified' : 'Verified (AES-GCM)';
 
@@ -2814,7 +2636,6 @@ export class NatBeamEngine {
         await this.sendControl(
           dc,
           { kind: 'file:verified', id, verified: true, mode: useSha ? 'sha256' : 'gcm' },
-          peer,
         );
         return;
       }
@@ -2863,7 +2684,6 @@ export class NatBeamEngine {
       await this.sendControl(
         dc,
         { kind: 'file:verified', id, verified: true, mode: useSha ? 'sha256' : 'gcm' },
-        peer,
       );
     } catch (err) {
       rec.chunks.length = 0;
@@ -2912,45 +2732,41 @@ export class NatBeamEngine {
     }
   }
 
-  private findPeerByDc(dc: RTCDataChannel): PeerConnectionRecord | null {
-    for (const peer of this.peers.values()) {
-      if (peer.dc === dc) return peer;
-    }
-    return null;
-  }
-
   private async sendControl(
     dc: RTCDataChannel,
     payload: ControlMessage,
-    peerOverride?: PeerConnectionRecord | null,
-  ): Promise<void> {
-    if (dc.readyState !== 'open') return;
-    const peer = peerOverride ?? this.findPeerByDc(dc);
-    const isPreSessionHs =
-      payload.kind === 'hs:init' ||
-      payload.kind === 'hs:resp' ||
-      payload.kind === 'hs:confirm' ||
-      payload.kind === 'hs:error';
+  ): Promise<boolean> {
+    const peer = Array.from(this.peers.values()).find((candidate) => candidate.dc === dc) ?? null;
+    const send = async (): Promise<boolean> => {
+      const isInitialHello = payload.kind === 'hello';
+      const isKeyConfirmation = payload.kind === 'session:confirm';
+      const keys = peer?.sessionKeys;
+      if (!peer || dc.readyState !== 'open') return false;
+      if (isInitialHello) {
+        if (keys || peer.localEcdhKeypair === null || !this.aesKey) return false;
+      } else if (!keys || (!peer.securityReady && !isKeyConfirmation)) {
+        return false;
+      }
+      const key = isInitialHello ? this.aesKey : keys?.sendControlKey;
+      if (!key) return false;
+      const envelope = await encryptControlMessage(
+        key,
+        payload,
+        !isInitialHello && keys ? keys.sendControlNonces : undefined,
+      );
+      if (dc.readyState !== 'open') return false;
+      try {
+        dc.send(JSON.stringify(envelope));
+        return true;
+      } catch {
+        return false;
+      }
+    };
 
-    let wireJson: string;
-    if (peer?.v3Ctx && !isPreSessionHs) {
-      const env = await encryptControlV3(peer.v3Ctx, payload);
-      wireJson = JSON.stringify(env);
-    } else if (isPreSessionHs || payload.kind === 'bye') {
-      if (!this.aesKey) return;
-      const env = await encryptControlMessage(this.aesKey, payload);
-      wireJson = JSON.stringify(env);
-    } else {
-      // Strict no-downgrade: never send post-handshake control messages over the room key.
-      return;
-    }
-
-    if (dc.readyState !== 'open') return;
-    try {
-      dc.send(wireJson);
-    } catch {
-      // Ignore send on closed/closing channel
-    }
+    if (!peer) return send();
+    const task = peer.controlSendChain.then(send, send);
+    peer.controlSendChain = task.then(() => undefined, () => undefined);
+    return task;
   }
 
   private stopConnections(): void {
@@ -2973,14 +2789,6 @@ export class NatBeamEngine {
       }
     }
     for (const peer of this.peers.values()) {
-      if (peer.v3Ctx) {
-        destroyV3SessionContext(peer.v3Ctx);
-        peer.v3Ctx = null;
-      }
-      if (peer.hs?.pendingCtx) {
-        destroyV3SessionContext(peer.hs.pendingCtx);
-      }
-      peer.hs = null;
       try {
         peer.dc.onclose = null;
         peer.pc.close();
