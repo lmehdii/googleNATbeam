@@ -37,6 +37,8 @@ data class PeerState(
     val protocol: String? = null,
     val rttMs: Int? = null,
     val verified: Boolean = false,
+    val securityReady: Boolean = false,
+    val securityVersion: Int? = null,
     val admission: PeerAdmission = PeerAdmission.PENDING,
     val remoteIsHost: Boolean = false,
     val pub: String = "",

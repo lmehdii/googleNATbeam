@@ -157,8 +157,8 @@ fun NatBeamScreen(
     var showScanner by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
 
-    val approvedCount = state.peers.count { it.verified && it.admission == PeerAdmission.APPROVED }
-    val hasPendingGuest = state.peers.any { it.verified && it.admission == PeerAdmission.PENDING }
+    val approvedCount = state.peers.count { it.verified && it.securityReady && it.admission == PeerAdmission.APPROVED }
+    val hasPendingGuest = state.peers.any { it.verified && it.securityReady && it.admission == PeerAdmission.PENDING }
     val canSend = approvedCount > 0 && state.blockedReason.isEmpty()
 
     Scaffold(
@@ -1264,7 +1264,9 @@ private fun PeersCard(
     onKickPeer: (String) -> Unit,
     onDisconnectPeer: (String) -> Unit
 ) {
-    val approvedCount = peers.count { it.verified && it.admission == PeerAdmission.APPROVED }
+    val readyPeers = peers.filter { it.verified && it.securityReady }
+    val handshakingCount = peers.size - readyPeers.size
+    val approvedCount = readyPeers.count { it.admission == PeerAdmission.APPROVED }
     NatBeamCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1281,19 +1283,19 @@ private fun PeersCard(
         }
         Spacer(Modifier.height(10.dp))
 
-        if (peers.isEmpty()) {
+        if (readyPeers.isEmpty()) {
             Text(
-                text = if (blockedReason.isNotEmpty()) {
-                    "Disconnected from this room."
-                } else {
-                    "No verified peer connected yet. Verified devices appear after cryptographic handshake."
+                text = when {
+                    blockedReason.isNotEmpty() -> "Disconnected from this room."
+                    handshakingCount > 0 -> "Verifying peer identity and secure session…"
+                    else -> "No verified peer connected yet. Verified devices appear after cryptographic handshake."
                 },
                 fontSize = 12.sp,
                 color = NatBeamColors.InkSubtle,
                 lineHeight = 18.sp
             )
         } else {
-            peers.forEachIndexed { idx, peer ->
+            readyPeers.forEachIndexed { idx, peer ->
                 if (idx > 0) HorizontalDivider(color = NatBeamColors.LineBorder, modifier = Modifier.padding(vertical = 10.dp))
                 when {
                     peer.admission == PeerAdmission.PENDING && isHost -> {
@@ -1319,7 +1321,7 @@ private fun PeersCard(
                                 Spacer(Modifier.height(4.dp))
                                 if (peer.isIpOnlyPaired) {
                                     Text(
-                                        "IP-only pairing · compare these 4 words on both screens before accepting:",
+                                        "IP-only pairing · compare the verification words on both screens before accepting:",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = NatBeamColors.WarnAmber

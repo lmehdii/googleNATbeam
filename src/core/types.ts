@@ -45,10 +45,8 @@ export interface PeerInfo {
   transport: 'webrtc' | 'lan';
   pub: string | null;
   sasWords: string[] | null;
-  sasCode?: string | null;
-  protocolVersion?: number;
-  v3State?: string;
-  isIpOnlyPaired?: boolean;
+  securityReady: boolean;
+  securityVersion: number | null;
   lastSeenAt: number;
 }
 
@@ -123,13 +121,6 @@ export interface ControlEnvelope {
   };
 }
 
-export interface V3ControlEnvelope {
-  _nb3: {
-    s: number;
-    ct: string;
-  };
-}
-
 export interface SignedHostFields {
   room: string;
   hostPub: string;
@@ -141,53 +132,6 @@ export interface SignedHostFields {
 
 export type ControlMessage =
   | {
-      kind: 'hs:init';
-      v: 3;
-      suite: string;
-      room: string;
-      instanceId: string;
-      idPub: string;
-      ecdhPub: string;
-      nonce: string;
-      isHost: boolean;
-      createdAt: number;
-      hasRoomKey: boolean;
-      name: string;
-      deviceType: DeviceType;
-      os: string;
-      browser: string;
-    }
-  | {
-      kind: 'hs:resp';
-      v: 3;
-      suite: string;
-      room: string;
-      instanceId: string;
-      idPub: string;
-      ecdhPub: string;
-      nonce: string;
-      isHost: boolean;
-      createdAt: number;
-      hasRoomKey: boolean;
-      sig: string;
-      mac: string;
-      name: string;
-      deviceType: DeviceType;
-      os: string;
-      browser: string;
-    }
-  | {
-      kind: 'hs:confirm';
-      v: 3;
-      sig: string;
-      mac: string;
-    }
-  | {
-      kind: 'hs:error';
-      v: 3;
-      reason: string;
-    }
-  | {
       kind: 'hello';
       name: string;
       deviceType: DeviceType;
@@ -197,9 +141,12 @@ export type ControlMessage =
       createdAt: number;
       instanceId: string;
       pub: string;
-      ecdhPub?: string;
-      ecdhSig?: string;
+      protocolVersion: number;
+      ecdhPub: string;
+      ecdhNonce: string;
+      ecdhSig: string;
     }
+  | { kind: 'session:confirm'; transcriptHash: string }
   | ({
       kind: 'host:approved';
       name: string;

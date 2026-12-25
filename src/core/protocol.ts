@@ -435,6 +435,27 @@ export function canonicalEcdhBindingPayload(
   );
 }
 
+/** Canonical v3 binding of one peer identity to a fresh per-connection ECDH key. */
+export function canonicalPeerKeyBindingPayloadV3(
+  room: string,
+  identityPub: string,
+  ecdhPub: string,
+  nonceB64u: string,
+): Uint8Array {
+  if (!identityPub || !ecdhPub || !nonceB64u) throw new Error('Incomplete peer key binding');
+  return TEXT_ENCODER.encode(
+    `NATBeam-PeerKey-v3\n3\n${normalizeRoomCode(room)}\n${identityPub}\n${ecdhPub}\n${nonceB64u}`,
+  );
+}
+
+/** AAD for session data; the sequence is also encoded in the final eight IV bytes. */
+export function sessionDataAadBytes(transferId: string, chunkIndex: number, sequence: bigint): Uint8Array {
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > 0xffffffff) {
+    throw new Error('Invalid chunk index');
+  }
+  return TEXT_ENCODER.encode(`NATBeam-Data-v3|${transferId}|${chunkIndex}|${sequence.toString()}`);
+}
+
 export interface DirectSignalExtras {
   room?: string;
   key?: string;
@@ -624,6 +645,7 @@ export function isHostControlKind(kind: string): boolean {
 
 const PRE_ADMISSION_KINDS = new Set([
   'hello',
+  'session:confirm',
   'host:approved',
   'host:declined',
   'host:kicked',

@@ -1,6 +1,6 @@
 # NATBeam for Android (Kotlin + Jetpack Compose + Material 3)
 
-Fast, lightweight, zero-account, end-to-end encrypted peer-to-peer file transfer app — **100% wire-compatible with [https://lmehdi.netlify.app/](https://lmehdi.netlify.app/)**.
+Fast, lightweight, zero-account, peer-to-peer file transfer app. Browser and Android source share the NATBeam v3 application-session protocol. Physical-device interoperability must be verified for each release.
 
 ## Build with GitHub Actions (Zero Local Setup)
 
@@ -30,14 +30,21 @@ Push a tag like `v1.0.0` to publish a GitHub Release with attached APKs automati
 
 | Scenario | Route Selected | Encryption |
 |---|---|---|
-| Android ↔ Android (same Wi-Fi / LAN) | LAN-first race (NSD + UDP HMAC beacon, 900 ms head start) + Direct TCP socket | AES-256-GCM (room key) |
-| Offline / No Router (Android ↔ Android) | Host `LocalOnlyHotspot` + 1-scan `natbeam-hs://` QR + Direct TCP | AES-256-GCM (room key) |
-| Offline / No Router (Android ↔ iPhone / PC) | Host `LocalOnlyHotspot` + embedded HTTP/WS server (`@noble` pure-JS E2E) + Dual QR | AES-256-GCM (room key) |
-| Android ↔ PC / iPhone / Web app (online) | WebRTC DataChannel (`natbeam-wt`) + `wss://` trackers | DTLS + AES-256-GCM |
-| Blocked trackers / Corporate Wi-Fi | Direct Handshake (`NB1:` / `NB2:` raw-deflate SDP) | DTLS + AES-256-GCM |
-| Strict 5G ↔ 5G (dual symmetric CGNAT) | Optional custom TURN relay (or tip to switch to Wi-Fi/IPv6) | DTLS + AES-256-GCM |
+| Android ↔ Android (same Wi-Fi / LAN) | LAN-first race (NSD + UDP HMAC beacon, 900 ms head start) + Direct TCP socket | Pairwise v3 AES-256-GCM inside the LAN frame |
+| Offline / No Router (Android ↔ Android) | Host `LocalOnlyHotspot` + 1-scan `natbeam-hs://` QR + Direct TCP | Pairwise v3 AES-256-GCM |
+| Offline / No Router (Android ↔ iPhone / PC) | Host `LocalOnlyHotspot` + embedded HTTP/WS server (`@noble` P-256 + HKDF + AES-GCM) + pairing QR | Pairwise v3 AES-256-GCM |
+| Android ↔ PC / iPhone / Web app (online) | WebRTC DataChannel (`natbeam-wt`) + `wss://` trackers | DTLS plus pairwise v3 AES-256-GCM |
+| Blocked trackers / Corporate Wi-Fi | Direct Handshake (`NB1:` / `NB2:` raw-deflate SDP) | DTLS plus pairwise v3 AES-256-GCM |
+| Strict 5G ↔ 5G (dual symmetric CGNAT) | Optional custom TURN relay (or tip to switch to Wi-Fi/IPv6) | DTLS plus pairwise v3 AES-256-GCM |
 
-## Security Guarantees
-- **Key stays client-side**: 32-byte key lives strictly inside the URL `#k=` fragment; never displayed on screen and never sent to trackers.
-- **Strict admission gate**: Every peer starts `pending`; identity, OS, endpoint, and latency remain hidden and all content/chunks are dropped until key verified **and** Host taps **Accept**.
-- **Zero-pause streaming**: Sends chunks immediately via `ContentResolver` slicing while computing `SHA-256` in the background; writes incoming files to app-private `cacheDir/natbeam_tmp` and exports atomically to `Downloads/NATBeam/` via `MediaStore` only after hash verification passes.
+## Security model (v3)
+- Invitation capability is client-side and carried in the URL fragment; trackers do not receive the room secret.
+- Each peer connection negotiates fresh P-256 ECDH material authenticated by P-256 identity signatures.
+- HKDF-SHA256 derives independent directional control and data keys. AES-256-GCM packets use authenticated metadata, unique per-key nonces and bounded replay windows.
+- A session is not ready until both peers confirm the same transcript. Host admission remains a separate approval decision.
+- Android secret settings and the persisted host identity are encrypted under an Android Keystore-protected wrapping key. Failure to protect secrets does not fall back to plaintext persistence.
+- Incoming Android files are staged in app-private storage, checked with incremental SHA-256 and exported to `Downloads/NATBeam/` through MediaStore only after verification succeeds.
+
+## Release validation warning
+
+The v3 protocol and current source changes have not received an independent cryptographic audit. Run the unit tests and Gradle builds, and test Android↔Android, Android↔browser hotspot, and Android↔browser WebRTC on physical devices before treating a build as a production release. See the repository root `SECURITY-REVIEW-NOTES.md` and `SECURITY-PROTOCOL-V3.md` for details.
