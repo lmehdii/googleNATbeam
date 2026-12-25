@@ -42,6 +42,7 @@ class LanBeaconDiscovery(
         hmacRoomTag: String,
         instancePrefix: String,
         tcpPort: Int,
+        shouldPause: () -> Boolean = { false },
         onPeerFound: (host: String, port: Int, instancePrefix: String) -> Unit
     ) {
         stop()
@@ -96,17 +97,21 @@ class LanBeaconDiscovery(
             sendSocket = sock
             val multicastAddr = runCatching { InetAddress.getByName(MULTICAST_GROUP) }.getOrNull()
             val globalBroadcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
+            val startedAt = System.currentTimeMillis()
             while (isActive && !sock.isClosed) {
-                val targets = LinkedHashSet<InetAddress>()
-                multicastAddr?.let { targets.add(it) }
-                globalBroadcast?.let { targets.add(it) }
-                collectDirectedBroadcasts().forEach { targets.add(it) }
-                targets.forEach { addr ->
-                    runCatching {
-                        sock.send(DatagramPacket(payload, payload.size, addr, NatBeamProtocol.LAN_BEACON_PORT))
+                if (!shouldPause()) {
+                    val targets = LinkedHashSet<InetAddress>()
+                    multicastAddr?.let { targets.add(it) }
+                    globalBroadcast?.let { targets.add(it) }
+                    collectDirectedBroadcasts().forEach { targets.add(it) }
+                    targets.forEach { addr ->
+                        runCatching {
+                            sock.send(DatagramPacket(payload, payload.size, addr, NatBeamProtocol.LAN_BEACON_PORT))
+                        }
                     }
                 }
-                delay(PROBE_INTERVAL_MS)
+                val elapsed = System.currentTimeMillis() - startedAt
+                delay(if (elapsed < 5000L) PROBE_INTERVAL_MS else 3000L)
             }
         }
     }

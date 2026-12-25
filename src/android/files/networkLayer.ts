@@ -185,6 +185,36 @@ class LanDiscoveryManager(context: Context) {
         }
     }
 
+    private val resolveQueue = java.util.ArrayDeque<Pair<NsdServiceInfo, (String, Int) -> Unit>>()
+    private var resolving = false
+
+    private fun drainResolveQueue() {
+        val next = synchronized(resolveQueue) {
+            if (resolving) return
+            resolveQueue.pollFirst()?.also { resolving = true }
+        } ?: return
+        val (service, callback) = next
+        @Suppress("DEPRECATION")
+        runCatching {
+            nsdManager.resolveService(service, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    synchronized(resolveQueue) { resolving = false }
+                    drainResolveQueue()
+                }
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    val host = serviceInfo.host?.hostAddress
+                    val port = serviceInfo.port
+                    if (host != null && port > 0) callback(host, port)
+                    synchronized(resolveQueue) { resolving = false }
+                    drainResolveQueue()
+                }
+            })
+        }.onFailure {
+            synchronized(resolveQueue) { resolving = false }
+            drainResolveQueue()
+        }
+    }
+
     fun discover(hashedRoomTag: String, onPeerResolved: (host: String, port: Int) -> Unit) {
         stopDiscovery()
         acquireMulticastLock()
@@ -195,16 +225,10 @@ class LanDiscoveryManager(context: Context) {
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (service.serviceName == activeServiceName) return
                 if (!service.serviceName.startsWith(expectedPrefix)) return
-                @Suppress("DEPRECATION")
-                runCatching {
-                    nsdManager.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-                        override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                            val host = serviceInfo.host?.hostAddress ?: return
-                            if (serviceInfo.port > 0) onPeerResolved(host, serviceInfo.port)
-                        }
-                    })
+                synchronized(resolveQueue) {
+                    resolveQueue.addLast(service to onPeerResolved)
                 }
+                drainResolveQueue()
             }
 
             override fun onServiceLost(service: NsdServiceInfo) = Unit
@@ -293,6 +317,7 @@ class LanBeaconDiscovery(
         hmacRoomTag: String,
         instancePrefix: String,
         tcpPort: Int,
+        shouldPause: () -> Boolean = { false },
         onPeerFound: (host: String, port: Int, instancePrefix: String) -> Unit
     ) {
         stop()
@@ -347,17 +372,21 @@ class LanBeaconDiscovery(
             sendSocket = sock
             val multicastAddr = runCatching { InetAddress.getByName(MULTICAST_GROUP) }.getOrNull()
             val globalBroadcast = runCatching { InetAddress.getByName("255.255.255.255") }.getOrNull()
+            val startedAt = System.currentTimeMillis()
             while (isActive && !sock.isClosed) {
-                val targets = LinkedHashSet<InetAddress>()
-                multicastAddr?.let { targets.add(it) }
-                globalBroadcast?.let { targets.add(it) }
-                collectDirectedBroadcasts().forEach { targets.add(it) }
-                targets.forEach { addr ->
-                    runCatching {
-                        sock.send(DatagramPacket(payload, payload.size, addr, NatBeamProtocol.LAN_BEACON_PORT))
+                if (!shouldPause()) {
+                    val targets = LinkedHashSet<InetAddress>()
+                    multicastAddr?.let { targets.add(it) }
+                    globalBroadcast?.let { targets.add(it) }
+                    collectDirectedBroadcasts().forEach { targets.add(it) }
+                    targets.forEach { addr ->
+                        runCatching {
+                            sock.send(DatagramPacket(payload, payload.size, addr, NatBeamProtocol.LAN_BEACON_PORT))
+                        }
                     }
                 }
-                delay(PROBE_INTERVAL_MS)
+                val elapsed = System.currentTimeMillis() - startedAt
+                delay(if (elapsed < 5000L) PROBE_INTERVAL_MS else 3000L)
             }
         }
     }
@@ -487,11 +516,19 @@ class HotspotManager(private val context: Context) {
                         @Suppress("DEPRECATION")
                         res.wifiConfiguration?.preSharedKey.orEmpty().trim('"')
                     }
-                    // Give the kernel a short moment to assign the AP interface IPv4 address.
-                    mainHandler.postDelayed({
-                        val ip = detectHotspotIpv4Address() ?: "192.168.43.1"
-                        onStarted(HotspotCredentials(ssid, password, ip))
-                    }, 350L)
+                    // Poll until the kernel assigns the AP interface IPv4 address (up to ~2.5s).
+                    val startedWaitMs = System.currentTimeMillis()
+                    val pollIp = object : Runnable {
+                        override fun run() {
+                            val detected = detectHotspotIpv4Address()
+                            if (detected != null || System.currentTimeMillis() - startedWaitMs >= 2500L) {
+                                onStarted(HotspotCredentials(ssid, password, detected ?: "192.168.43.1"))
+                            } else {
+                                mainHandler.postDelayed(this, 150L)
+                            }
+                        }
+                    }
+                    mainHandler.postDelayed(pollIp, 150L)
                 }
 
                 override fun onStopped() {
@@ -752,7 +789,12 @@ class LocalWebServer(
 
     private fun handleSocket(socket: Socket) {
         try {
+            if (clients.size >= 16) {
+                socket.close()
+                return
+            }
             socket.tcpNoDelay = true
+            socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream(), 256 * 1024)
             val output = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
             val requestHeader = readHttpHeader(input) ?: run {
@@ -965,6 +1007,14 @@ class DirectLanTransport(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val outputStreams = ConcurrentHashMap<Socket, DataOutputStream>()
+    private val sessionKeys = ConcurrentHashMap<Socket, ByteArray>()
+
+    fun setSessionKey(socket: Socket, key: ByteArray) {
+        sessionKeys[socket] = key
+    }
+
+    private fun frameAad(frameType: Byte): ByteArray =
+        "natbeam-lan-v2|\${frameType.toInt()}".toByteArray(Charsets.UTF_8)
 
     fun startServer(preferredPort: Int = 0): Int {
         close()
@@ -1018,7 +1068,8 @@ class DirectLanTransport(
         if (socket.isClosed) return false
         return runCatching {
             val iv = NatBeamCrypto.randomIv()
-            val ct = NatBeamCrypto.encryptAesGcm(roomKey, iv, payload)
+            val key = sessionKeys[socket] ?: roomKey
+            val ct = NatBeamCrypto.encryptAesGcm(key, iv, payload, frameAad(frameType))
             val out = outputStreams.getOrPut(socket) {
                 DataOutputStream(BufferedOutputStream(socket.getOutputStream(), SOCKET_BUFFER_BYTES))
             }
@@ -1035,6 +1086,7 @@ class DirectLanTransport(
 
     fun closeSocket(socket: Socket) {
         outputStreams.remove(socket)
+        sessionKeys.remove(socket)
         runCatching { socket.close() }
     }
 
@@ -1050,7 +1102,15 @@ class DirectLanTransport(
                     input.readFully(buf)
                     val iv = buf.copyOfRange(0, 12)
                     val ct = buf.copyOfRange(12, buf.size)
-                    val plain = NatBeamCrypto.decryptAesGcm(roomKey, iv, ct)
+                    val key = sessionKeys[socket] ?: roomKey
+                    val aad = frameAad(frameType)
+                    val plain = runCatching {
+                        NatBeamCrypto.decryptAesGcm(key, iv, ct, aad)
+                    }.getOrElse {
+                        // Fallback strictly to roomKey only if sessionKey was just negotiated mid-flight.
+                        if (key !== roomKey) NatBeamCrypto.decryptAesGcm(roomKey, iv, ct, aad)
+                        else throw it
+                    }
                     when (frameType) {
                         TYPE_CONTROL -> onControl(String(plain, Charsets.UTF_8), socket)
                         TYPE_BINARY -> onBinary(plain, socket)
@@ -1063,6 +1123,7 @@ class DirectLanTransport(
                 // Socket closed or tampered frame rejected by GCM tag
             } finally {
                 outputStreams.remove(socket)
+                sessionKeys.remove(socket)
                 runCatching { socket.close() }
                 onDisconnected(socket)
             }
@@ -1071,6 +1132,7 @@ class DirectLanTransport(
 
     private fun tuneSocket(socket: Socket) {
         socket.tcpNoDelay = true
+        socket.soTimeout = 30_000
         runCatching { socket.sendBufferSize = SOCKET_BUFFER_BYTES }
         runCatching { socket.receiveBufferSize = SOCKET_BUFFER_BYTES }
     }
@@ -1082,6 +1144,7 @@ class DirectLanTransport(
             runCatching { sock.close() }
         }
         outputStreams.clear()
+        sessionKeys.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
     }
@@ -1293,7 +1356,7 @@ class WebRtcTransportManager(context: Context) {
     suspend fun createAnswerAndWaitIce(
         pc: PeerConnection,
         remoteOfferSdp: String,
-        timeoutMs: Long = 1500L
+        timeoutMs: Long = 2500L
     ): String? {
         val remoteDone = CompletableDeferred<Boolean>()
         val offerDesc = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
@@ -1373,6 +1436,11 @@ class WebRtcTransportManager(context: Context) {
     fun closePeerConnection(pc: PeerConnection) {
         iceListeners.remove(pc)
         runCatching { pc.close() }
+        runCatching { pc.dispose() }
+    }
+
+    fun restartIce(pc: PeerConnection) {
+        runCatching { pc.restartIce() }
     }
 
     fun dispose() {

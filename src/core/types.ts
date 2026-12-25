@@ -1,3 +1,5 @@
+import type { DownloadMode, DownloadState } from './downloads';
+
 export type PeerAdmissionState = 'pending' | 'approved';
 
 export type DeviceType = 'mobile' | 'tablet' | 'desktop';
@@ -59,8 +61,12 @@ export interface TransferItem {
   status: TransferStatus;
   detail: string;
   blobUrl?: string;
+  downloadState?: DownloadState;
+  verified?: boolean;
   canCancel: boolean;
   canSave: boolean;
+  canSaveAgain: boolean;
+  canFreeRam: boolean;
   canDiscard: boolean;
   updatedAt: number;
 }
@@ -93,7 +99,17 @@ export interface AppSettings {
   customTrackers: string[];
   turn: TurnConfig;
   autoAccept: boolean;
-  autoSaveFiles: boolean;
+  downloadMode: DownloadMode;
+}
+
+export interface NatCheckResult {
+  status: 'idle' | 'running' | 'ok' | 'warn' | 'error';
+  localIps: string[];
+  publicIp: string | null;
+  natType: string;
+  relaySeen: boolean;
+  detail: string;
+  checkedAt: number;
 }
 
 export interface ControlEnvelope {
@@ -123,6 +139,8 @@ export type ControlMessage =
       createdAt: number;
       instanceId: string;
       pub: string;
+      ecdhPub?: string;
+      ecdhSig?: string;
     }
   | ({
       kind: 'host:approved';
@@ -130,6 +148,7 @@ export type ControlMessage =
       deviceType: DeviceType;
       os: string;
       browser: string;
+      ecdhPub?: string;
     } & SignedHostFields)
   | ({ kind: 'host:declined' } & SignedHostFields)
   | ({ kind: 'host:kicked' } & SignedHostFields)

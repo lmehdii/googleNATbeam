@@ -128,7 +128,12 @@ class LocalWebServer(
 
     private fun handleSocket(socket: Socket) {
         try {
+            if (clients.size >= 16) {
+                socket.close()
+                return
+            }
             socket.tcpNoDelay = true
+            socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream(), 256 * 1024)
             val output = BufferedOutputStream(socket.getOutputStream(), 256 * 1024)
             val requestHeader = readHttpHeader(input) ?: run {

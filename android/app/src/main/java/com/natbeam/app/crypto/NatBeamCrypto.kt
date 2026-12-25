@@ -280,6 +280,16 @@ object NatBeamCrypto {
             b.trim().lowercase().toByteArray(Charsets.UTF_8)
         )
 
+    fun computeHostFingerprintB64u(pubOrFpB64u: String): String {
+        val trimmed = pubOrFpB64u.trim()
+        if (trimmed.isEmpty()) return ""
+        return runCatching {
+            val raw = decodeBase64Url(trimmed)
+            if (raw.size == 16) encodeBase64Url(raw)
+            else encodeBase64Url(MessageDigest.getInstance("SHA-256").digest(raw).copyOf(16))
+        }.getOrDefault("")
+    }
+
     fun newSha256(): MessageDigest = MessageDigest.getInstance("SHA-256")
 
     fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }

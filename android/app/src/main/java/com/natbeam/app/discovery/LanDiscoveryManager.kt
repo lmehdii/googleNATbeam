@@ -61,6 +61,36 @@ class LanDiscoveryManager(context: Context) {
         }
     }
 
+    private val resolveQueue = java.util.ArrayDeque<Pair<NsdServiceInfo, (String, Int) -> Unit>>()
+    private var resolving = false
+
+    private fun drainResolveQueue() {
+        val next = synchronized(resolveQueue) {
+            if (resolving) return
+            resolveQueue.pollFirst()?.also { resolving = true }
+        } ?: return
+        val (service, callback) = next
+        @Suppress("DEPRECATION")
+        runCatching {
+            nsdManager.resolveService(service, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    synchronized(resolveQueue) { resolving = false }
+                    drainResolveQueue()
+                }
+                override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                    val host = serviceInfo.host?.hostAddress
+                    val port = serviceInfo.port
+                    if (host != null && port > 0) callback(host, port)
+                    synchronized(resolveQueue) { resolving = false }
+                    drainResolveQueue()
+                }
+            })
+        }.onFailure {
+            synchronized(resolveQueue) { resolving = false }
+            drainResolveQueue()
+        }
+    }
+
     fun discover(hashedRoomTag: String, onPeerResolved: (host: String, port: Int) -> Unit) {
         stopDiscovery()
         acquireMulticastLock()
@@ -71,16 +101,10 @@ class LanDiscoveryManager(context: Context) {
             override fun onServiceFound(service: NsdServiceInfo) {
                 if (service.serviceName == activeServiceName) return
                 if (!service.serviceName.startsWith(expectedPrefix)) return
-                @Suppress("DEPRECATION")
-                runCatching {
-                    nsdManager.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-                        override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                            val host = serviceInfo.host?.hostAddress ?: return
-                            if (serviceInfo.port > 0) onPeerResolved(host, serviceInfo.port)
-                        }
-                    })
+                synchronized(resolveQueue) {
+                    resolveQueue.addLast(service to onPeerResolved)
                 }
+                drainResolveQueue()
             }
 
             override fun onServiceLost(service: NsdServiceInfo) = Unit

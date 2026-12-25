@@ -2,16 +2,19 @@ import {
   BUFFER_HIGH_WATER_BYTES,
   BUFFER_LOW_THRESHOLD_BYTES,
   DATA_CHANNEL_LABEL,
+  DEFAULT_STUN_SERVERS,
   ENCRYPT_PIPELINE_DEPTH,
   TRACKERS_FEED_URL,
   UI_PROGRESS_THROTTLE_MS,
   buildRtcConfig,
   canProcessBinaryChunk,
   canProcessControlMessage,
+  canonicalEcdhBindingPayload,
   canonicalHostPayload,
   canonicalizeWssUrl,
   chunkAadBytes,
   computeChunkSize,
+  computeHostFingerprintB64u,
   decodeDirectSignalAsync,
   detectClient,
   encodeDirectSignalAsync,
@@ -32,24 +35,38 @@ import {
   shouldReplaceDuplicatePeer,
   sortTrackersByStatusAndLatency,
   unpackBinaryChunk,
+  validateFileOffer,
 } from './protocol';
 import {
   aesGcmDecrypt,
   aesGcmEncrypt,
   computePairwiseSasWords,
   decryptControlMessage,
+  deriveEcdhSharedX32,
   deriveInfoHashBinary,
+  derivePairSessionKey,
   encryptControlMessage,
   exportIdentityPrivateJwk,
+  generateEcdhKeypair,
   generateIdentityKeypair,
   generateRoomKeyB64u,
   importAes256Key,
   importIdentityKeypairFromJwk,
-  sha256Hex,
   signPayloadBytes,
   verifyPayloadBytes,
+  type EcdhKeyPair,
   type IdentityKeyPair,
 } from './crypto';
+import { Sha256 } from './sha256';
+import {
+  BLOB_GRACE_MS,
+  promptSaveFileHandle,
+  sanitizeDownloadName,
+  supportsSaveFilePicker,
+  triggerAnchorDownload,
+  type DownloadState,
+  type FileSystemWritableLike,
+} from './downloads';
 import {
   isFeedCacheFresh,
   loadCachedFeed,
@@ -63,6 +80,7 @@ import type {
   BlockedReason,
   ControlEnvelope,
   ControlMessage,
+  NatCheckResult,
   NoticeBanner,
   PeerInfo,
   SharedNote,
@@ -76,18 +94,23 @@ const HEARTBEAT_INTERVAL_MS = 8000;
 const PEER_IDLE_TIMEOUT_MS = 22000;
 const UNVERIFIED_TIMEOUT_MS = 12000;
 const PENDING_OFFER_TTL_MS = 90000;
-const TRACKER_RECONNECT_INTERVAL_MS = 20000;
+const TRACKER_RECONNECT_INTERVAL_MS = 15000;
 const TRACKER_REANNOUNCE_INTERVAL_MS = 45000;
+const TRACKER_BASE_BACKOFF_MS = 5000;
+const TRACKER_MAX_BACKOFF_MS = 120000;
 
 interface IncomingRecord {
   peerId: string;
   name: string;
   size: number;
   mime: string;
+  chunkSize: number;
   sha256: string;
   hasDone: boolean;
   total: number;
   chunks: Array<Uint8Array | null>;
+  hasher: Sha256;
+  nextHashIdx: number;
   got: number;
   bytes: number;
   startedAt: number;
@@ -95,6 +118,9 @@ interface IncomingRecord {
   cancelled: boolean;
   awaitingDone: boolean;
   finalizing: boolean;
+  writable: FileSystemWritableLike | null;
+  writeChain: Promise<void>;
+  savedToDisk: boolean;
 }
 
 interface ActiveSendRecord {
@@ -113,12 +139,14 @@ interface PeerConnectionRecord extends PeerInfo {
   connectedAt: number;
   lastPingSentAt: number;
   lastHostSeq: number;
+  sessionKey: CryptoKey | null;
 }
 
 export interface EngineSnapshot {
   room: string;
   keyRaw: string;
   hostPub: string;
+  hostFp: string;
   sasWords: string[];
   isHost: boolean;
   sessionClosed: boolean;
@@ -131,6 +159,8 @@ export interface EngineSnapshot {
   notice: NoticeBanner | null;
   directSignalOut: string;
   directSignalStatus: string;
+  natCheck: NatCheckResult;
+  supportsDiskStream: boolean;
 }
 
 type Listener = (snapshot: EngineSnapshot) => void;
@@ -194,7 +224,10 @@ export class NatBeamEngine {
   private aesKey: CryptoKey | null = null;
   private identity: IdentityKeyPair | null = null;
   private identityPrivJwk: JsonWebKey | null = null;
+  private ecdhKeypair: EcdhKeyPair | null = null;
+  private ecdhSig = '';
   private pinnedHostPub = '';
+  private pinnedHostFp = '';
   private hostSeq = 0;
   private isHost = true;
   private sessionClosed = false;
@@ -203,12 +236,23 @@ export class NatBeamEngine {
   private notice: NoticeBanner | null = null;
   private directSignalOut = '';
   private directSignalStatus = '';
+  private natCheck: NatCheckResult = {
+    status: 'idle',
+    localIps: [],
+    publicIp: null,
+    natType: '',
+    relaySeen: false,
+    detail: '',
+    checkedAt: 0,
+  };
 
   private swarmGen = 0;
   private dcSeq = 0;
   private currentInfoHash = '';
   private trackerSockets = new Map<string, WebSocket>();
   private trackerOpenedAt = new Map<string, number>();
+  private trackerFailCounts = new Map<string, number>();
+  private trackerNextRetryAt = new Map<string, number>();
   private pendingOffers = new Map<string, { pc: RTCPeerConnection; dc: RTCDataChannel; offerId: string; createdAt: number }>();
   private answeredOfferIds = new Map<string, number>();
   private peers = new Map<string, PeerConnectionRecord>();
@@ -222,6 +266,7 @@ export class NatBeamEngine {
   private incoming = new Map<string, IncomingRecord>();
   private activeSends = new Map<string, ActiveSendRecord>();
   private blobUrls = new Map<string, string>();
+  private blobReleaseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private notes: SharedNote[] = [];
   private manualPc: RTCPeerConnection | null = null;
   private wakeLock: WakeLockSentinel | null = null;
@@ -290,7 +335,16 @@ export class NatBeamEngine {
     }));
 
     const peerList: PeerInfo[] = Array.from(this.peers.values()).map(
-      ({ pc: _pc, dc: _dc, instanceId: _iid, connectedAt: _cat, lastPingSentAt: _lp, lastHostSeq: _lhs, ...info }) => info,
+      ({
+        pc: _pc,
+        dc: _dc,
+        instanceId: _iid,
+        connectedAt: _cat,
+        lastPingSentAt: _lp,
+        lastHostSeq: _lhs,
+        sessionKey: _sk,
+        ...info
+      }) => info,
     );
 
     const primaryPeer = peerList.find((p) => p.verified && p.sasWords) ?? null;
@@ -298,10 +352,16 @@ export class NatBeamEngine {
       (a, b) => b.updatedAt - a.updatedAt,
     );
 
+    const activeHostPub = this.isHost ? (this.identity?.pubB64u ?? '') : this.pinnedHostPub;
+    const activeHostFp = this.isHost
+      ? computeHostFingerprintB64u(this.identity?.pubB64u ?? '')
+      : (this.pinnedHostFp || computeHostFingerprintB64u(this.pinnedHostPub));
+
     return {
       room: this.room,
       keyRaw: this.keyRaw,
-      hostPub: this.isHost ? (this.identity?.pubB64u ?? '') : this.pinnedHostPub,
+      hostPub: activeHostPub,
+      hostFp: activeHostFp,
       sasWords: primaryPeer?.sasWords ?? [],
       isHost: this.isHost,
       sessionClosed: this.sessionClosed,
@@ -314,6 +374,8 @@ export class NatBeamEngine {
       notice: this.notice,
       directSignalOut: this.directSignalOut,
       directSignalStatus: this.directSignalStatus,
+      natCheck: this.natCheck,
+      supportsDiskStream: supportsSaveFilePicker(),
     };
   }
 
@@ -325,11 +387,30 @@ export class NatBeamEngine {
   }
 
   public updateSettings(next: AppSettings, reconnectTrackers = false): void {
+    const prevCustom = this.settings.customTrackers.join('\n');
     this.settings = next;
     this.trackerUrls = mergeTrackers(this.settings.customTrackers, this.feedUrls);
+    const trackersChanged = next.customTrackers.join('\n') !== prevCustom;
     this.emit();
-    if (reconnectTrackers && !this.sessionClosed && this.room && this.keyRaw) {
-      void this.startSwarm(this.room, this.keyRaw, this.isHost, this.pinnedHostPub || null);
+    // Never tear down live approved peers or active file transfers when saving settings!
+    if ((reconnectTrackers || trackersChanged) && !this.sessionClosed && this.currentInfoHash && this.aesKey) {
+      const keep = new Set(this.trackerUrls);
+      for (const [url, ws] of Array.from(this.trackerSockets.entries())) {
+        if (!keep.has(url)) {
+          try {
+            ws.onclose = null;
+            ws.close();
+          } catch {
+            // ignore
+          }
+          this.trackerSockets.delete(url);
+        }
+      }
+      for (const url of this.trackerUrls) {
+        this.trackerFailCounts.delete(url);
+        this.trackerNextRetryAt.delete(url);
+      }
+      this.reconnectDeadTrackers(true);
     }
   }
 
@@ -347,7 +428,7 @@ export class NatBeamEngine {
     roomCode: string,
     keyB64u?: string,
     asHost?: boolean,
-    pinnedHostPub?: string | null,
+    pinnedHostPubOrFp?: string | null,
   ): Promise<void> {
     this.stopConnections();
     this.cleanupEphemeralTransfers();
@@ -363,7 +444,7 @@ export class NatBeamEngine {
     this.room = normalizeRoomCode(roomCode || generateRoomCode());
     this.keyRaw = keyB64u?.trim() || generateRoomKeyB64u();
 
-    // Load or generate ECDSA P-256 identity keypair.
+    // Load or generate ECDSA P-256 identity keypair + ephemeral ECDH P-256 keypair.
     try {
       const saved = this.isHost ? loadPersistedHostIdentity() : null;
       if (saved && saved.room === this.room) {
@@ -377,17 +458,32 @@ export class NatBeamEngine {
           this.hostSeq = 0;
         }
       }
+      this.ecdhKeypair = await generateEcdhKeypair();
+      this.ecdhSig = await signPayloadBytes(
+        this.identity.privateKey,
+        canonicalEcdhBindingPayload(this.room, this.identity.pubB64u, this.ecdhKeypair.pubB64u),
+      );
     } catch {
       this.identity = null;
       this.identityPrivJwk = null;
+      this.ecdhKeypair = null;
+      this.ecdhSig = '';
     }
 
     if (this.isHost) {
       this.pinnedHostPub = this.identity?.pubB64u ?? '';
+      this.pinnedHostFp = computeHostFingerprintB64u(this.pinnedHostPub);
       persistHostRoom(this.room);
       this.persistCurrentHostIdentity();
     } else {
-      this.pinnedHostPub = pinnedHostPub?.trim() || '';
+      const rawPin = pinnedHostPubOrFp?.trim() || '';
+      if (rawPin && rawPin.length > 32) {
+        this.pinnedHostPub = rawPin;
+        this.pinnedHostFp = computeHostFingerprintB64u(rawPin);
+      } else {
+        this.pinnedHostPub = '';
+        this.pinnedHostFp = rawPin;
+      }
       persistHostRoom(null);
       persistHostIdentity(null);
     }
@@ -507,6 +603,8 @@ export class NatBeamEngine {
         ws.close();
         return;
       }
+      this.trackerFailCounts.delete(url);
+      this.trackerNextRetryAt.delete(url);
       this.trackerLatencies.set(url, Math.max(1, Date.now() - t0));
       this.trackerStatuses.set(url, 'connected');
       this.emit();
@@ -516,6 +614,7 @@ export class NatBeamEngine {
     ws.onerror = () => {
       clearTimeout(timer);
       if (currentGen !== this.swarmGen) return;
+      this.scheduleTrackerBackoff(url);
       this.trackerStatuses.set(url, 'error');
       this.emit();
     };
@@ -526,6 +625,7 @@ export class NatBeamEngine {
         this.trackerSockets.delete(url);
       }
       if (currentGen !== this.swarmGen) return;
+      this.scheduleTrackerBackoff(url);
       const current = this.trackerStatuses.get(url);
       if (current !== 'error' && current !== 'timeout') {
         this.trackerStatuses.set(url, 'closed');
@@ -660,6 +760,13 @@ export class NatBeamEngine {
     }
   }
 
+  private scheduleTrackerBackoff(url: string): void {
+    const fails = Math.min(6, (this.trackerFailCounts.get(url) ?? 0) + 1);
+    this.trackerFailCounts.set(url, fails);
+    const delay = Math.min(TRACKER_MAX_BACKOFF_MS, TRACKER_BASE_BACKOFF_MS * Math.pow(2, fails - 1));
+    this.trackerNextRetryAt.set(url, Date.now() + delay);
+  }
+
   private reconnectDeadTrackers(forceReannounce = false): void {
     if (this.sessionClosed || !this.currentInfoHash || typeof WebSocket === 'undefined') return;
     const now = Date.now();
@@ -683,6 +790,8 @@ export class NatBeamEngine {
         currentWs.readyState === WebSocket.CLOSED ||
         currentWs.readyState === WebSocket.CLOSING
       ) {
+        const nextAllowed = this.trackerNextRetryAt.get(url) ?? 0;
+        if (!forceReannounce && now < nextAllowed) continue;
         this.openTracker(url, this.swarmGen, this.currentInfoHash);
       } else if (
         forceReannounce &&
@@ -781,19 +890,126 @@ export class NatBeamEngine {
 
   public requestRejoin(): void {
     this.blockedReason = '';
-    void this.startSwarm(this.room, this.keyRaw, false, this.pinnedHostPub || null);
+    void this.startSwarm(this.room, this.keyRaw, false, this.pinnedHostPub || this.pinnedHostFp || null);
   }
 
   public retryTrackers(): void {
     if (this.sessionClosed) return;
     this.lastAnnounceAt = 0;
+    for (const url of this.trackerUrls) {
+      this.trackerFailCounts.delete(url);
+      this.trackerNextRetryAt.delete(url);
+    }
     if (this.currentInfoHash && this.aesKey) {
       this.trackerUrls = mergeTrackers(this.settings.customTrackers, this.feedUrls);
       this.reconnectDeadTrackers(true);
       this.emit();
       return;
     }
-    void this.startSwarm(this.room, this.keyRaw, this.isHost, this.pinnedHostPub || null);
+    void this.startSwarm(this.room, this.keyRaw, this.isHost, this.pinnedHostPub || this.pinnedHostFp || null);
+  }
+
+  public async testNetworkNat(): Promise<void> {
+    if (typeof RTCPeerConnection === 'undefined') {
+      this.natCheck = {
+        status: 'error',
+        localIps: [],
+        publicIp: null,
+        natType: 'Unavailable',
+        relaySeen: false,
+        detail: 'WebRTC is unavailable in this browser.',
+        checkedAt: Date.now(),
+      };
+      this.emit();
+      return;
+    }
+    this.natCheck = {
+      status: 'running',
+      localIps: [],
+      publicIp: null,
+      natType: 'Testing…',
+      relaySeen: false,
+      detail: 'Probing STUN servers…',
+      checkedAt: Date.now(),
+    };
+    this.emit();
+
+    const localIps = new Set<string>();
+    const srflxIps = new Set<string>();
+    const srflxPorts = new Set<number>();
+    let relaySeen = false;
+
+    const pc = new RTCPeerConnection({ iceServers: [...DEFAULT_STUN_SERVERS] });
+    try {
+      pc.createDataChannel('nat-probe');
+      pc.onicecandidate = (ev) => {
+        const cand = ev.candidate;
+        if (!cand?.candidate) return;
+        const type = cand.type;
+        const addr = cand.address;
+        if (type === 'host' && addr && !addr.endsWith('.local')) localIps.add(addr);
+        if (type === 'srflx' && addr) {
+          srflxIps.add(addr);
+          if (typeof cand.port === 'number') srflxPorts.add(cand.port);
+        }
+        if (type === 'relay') relaySeen = true;
+      };
+      await pc.setLocalDescription(await pc.createOffer());
+      await waitIceComplete(pc, 3500);
+
+      const pubList = Array.from(srflxIps);
+      const locList = Array.from(localIps);
+      const publicIp = pubList[0] ?? null;
+
+      if (srflxPorts.size > 1 || pubList.length > 1) {
+        this.natCheck = {
+          status: 'warn',
+          localIps: locList,
+          publicIp,
+          natType: 'Symmetric / Strict NAT',
+          relaySeen,
+          detail: 'Public port varies across STUN servers. Add a TURN relay if remote peers time out.',
+          checkedAt: Date.now(),
+        };
+      } else if (publicIp) {
+        this.natCheck = {
+          status: 'ok',
+          localIps: locList,
+          publicIp,
+          natType: 'Direct P2P ready',
+          relaySeen,
+          detail: `STUN reached (${publicIp}). Direct connections should work across most networks.`,
+          checkedAt: Date.now(),
+        };
+      } else {
+        this.natCheck = {
+          status: 'warn',
+          localIps: locList,
+          publicIp: null,
+          natType: 'No public STUN reply',
+          relaySeen,
+          detail: 'UDP STUN may be blocked by a firewall or VPN. Same Wi-Fi or TURN relay will still work.',
+          checkedAt: Date.now(),
+        };
+      }
+    } catch {
+      this.natCheck = {
+        status: 'error',
+        localIps: [],
+        publicIp: null,
+        natType: 'Check failed',
+        relaySeen: false,
+        detail: 'Could not run STUN probe.',
+        checkedAt: Date.now(),
+      };
+    } finally {
+      try {
+        pc.close();
+      } catch {
+        // ignore
+      }
+      this.emit();
+    }
   }
 
   public endSession(): void {
@@ -807,8 +1023,11 @@ export class NatBeamEngine {
     this.keyRaw = '';
     this.room = '';
     this.pinnedHostPub = '';
+    this.pinnedHostFp = '';
     this.identity = null;
     this.identityPrivJwk = null;
+    this.ecdhKeypair = null;
+    this.ecdhSig = '';
     this.directSignalOut = '';
     this.directSignalStatus = '';
     this.blockedReason = '';
@@ -966,7 +1185,7 @@ export class NatBeamEngine {
       sentAt: Date.now(),
     };
     for (const peer of approved) {
-      await this.sendControl(peer.dc, msg);
+      await this.sendControl(peer.dc, msg, peer.sessionKey ?? this.aesKey);
     }
     this.notes = [
       {
@@ -1020,6 +1239,8 @@ export class NatBeamEngine {
       detail: `0 B / ${formatBytes(file.size)} · Starting`,
       canCancel: true,
       canSave: false,
+      canSaveAgain: false,
+      canFreeRam: false,
       canDiscard: false,
       updatedAt: Date.now(),
     });
@@ -1044,99 +1265,118 @@ export class NatBeamEngine {
         } catch {
           // Browser may clamp threshold silently
         }
-        await this.sendControl(peer.dc, {
-          kind: 'file:offer',
-          id,
-          name: cleanName,
-          size: file.size,
-          mime: file.type || 'application/octet-stream',
-          sha256: '',
-          totalChunks,
-          chunkSize,
-          senderName: this.settings.deviceName,
-        });
-      }
-
-      const shaPromise =
-        file.size <= 256 * 1024 * 1024
-          ? file.arrayBuffer().then((buf) => sha256Hex(buf)).catch(() => '')
-          : Promise.resolve('');
-
-      const startedAt = Date.now();
-      let lastUiAt = 0;
-      let sentAnyOverall = false;
-
-      for (let base = 0; base < totalChunks; base += ENCRYPT_PIPELINE_DEPTH) {
-        if (sendState.cancelled) break;
-        const batchCount = Math.min(ENCRYPT_PIPELINE_DEPTH, totalChunks - base);
-        const tasks: Array<Promise<{ end: number; packet: Uint8Array }>> = [];
-
-        for (let k = 0; k < batchCount; k++) {
-          const index = base + k;
-          const start = index * chunkSize;
-          const end = Math.min(file.size, start + chunkSize);
-          const iv = getRandomBytes(12);
-          const key = this.aesKey;
-          const aad = chunkAadBytes(id, index);
-          tasks.push(
-            file
-              .slice(start, end)
-              .arrayBuffer()
-              .then((ab) => aesGcmEncrypt(key, iv, new Uint8Array(ab), aad))
-              .then((ct) => ({ end, packet: packBinaryChunk(id, index, iv, ct) })),
-          );
-        }
-
-        const batch = await Promise.all(tasks);
-        if (sendState.cancelled) break;
-
-        let sentAny = false;
-        let lastEnd = 0;
-        for (const item of batch) {
-          if (sendState.cancelled) break;
-          lastEnd = item.end;
-          for (const pid of Array.from(sendState.peerIds)) {
-            const peer = this.peers.get(pid);
-            if (!peer || peer.admission !== 'approved' || peer.dc.readyState !== 'open') continue;
-            if (peer.dc.bufferedAmount > BUFFER_HIGH_WATER_BYTES) {
-              await waitBufferLow(peer.dc, BUFFER_LOW_THRESHOLD_BYTES, sendState);
-            }
-            if (!sendState.cancelled && peer.dc.readyState === 'open') {
-              peer.dc.send(item.packet as unknown as ArrayBufferView<ArrayBuffer>);
-              sentAny = true;
-              sentAnyOverall = true;
-            }
-          }
-          if (!sentAny) break;
-        }
-        if (!sentAny) break;
-
-        const now = Date.now();
-        if (base + batchCount >= totalChunks || now - lastUiAt >= UI_PROGRESS_THROTTLE_MS) {
-          lastUiAt = now;
-          const elapsed = Math.max(0.05, (now - startedAt) / 1000);
-          const speed = lastEnd / elapsed;
-          const rem = Math.max(0, file.size - lastEnd);
-          const pct = file.size > 0 ? Math.min(100, Math.round((lastEnd / file.size) * 100)) : 100;
-          this.upsertTransfer({
+        await this.sendControl(
+          peer.dc,
+          {
+            kind: 'file:offer',
             id,
             name: cleanName,
             size: file.size,
             mime: file.type || 'application/octet-stream',
-            direction: 'send',
-            transferred: lastEnd,
-            pct,
-            speedBps: speed,
-            etaSec: speed > 0 ? Math.ceil(rem / speed) : null,
-            status: 'active',
-            detail: `${formatBytes(lastEnd)} / ${formatBytes(file.size)} · ${formatSpeed(speed)} · ETA ${formatEta(rem, speed)}`,
-            canCancel: true,
-            canSave: false,
-            canDiscard: false,
-            updatedAt: now,
-          });
-        }
+            sha256: '',
+            totalChunks,
+            chunkSize,
+            senderName: this.settings.deviceName,
+          },
+          peer.sessionKey ?? this.aesKey,
+        );
       }
+
+      // Compute full SHA-256 incrementally while reading chunks once — zero 256 MB cliff, constant RAM!
+      const hasher = new Sha256();
+      const startedAt = Date.now();
+      let lastUiAt = 0;
+      let sentAnyOverall = false;
+
+      // Per-peer independent send loops prevent one slow peer from stalling faster peers.
+      const sendToPeer = async (pid: string): Promise<boolean> => {
+        const peer = this.peers.get(pid);
+        if (!peer || peer.admission !== 'approved' || peer.dc.readyState !== 'open') return false;
+        const encKey = peer.sessionKey ?? this.aesKey!;
+        const isHashOwner = pid === Array.from(targetIds)[0];
+        let peerSentAny = false;
+
+        for (let base = 0; base < totalChunks; base += ENCRYPT_PIPELINE_DEPTH) {
+          if (sendState.cancelled) break;
+          const batchCount = Math.min(ENCRYPT_PIPELINE_DEPTH, totalChunks - base);
+          const tasks: Array<Promise<{ index: number; end: number; plain: Uint8Array; packet: Uint8Array }>> = [];
+
+          for (let k = 0; k < batchCount; k++) {
+            const index = base + k;
+            const start = index * chunkSize;
+            const end = Math.min(file.size, start + chunkSize);
+            const iv = getRandomBytes(12);
+            const aad = chunkAadBytes(id, index);
+            tasks.push(
+              file
+                .slice(start, end)
+                .arrayBuffer()
+                .then(async (ab) => {
+                  const plain = new Uint8Array(ab);
+                  const ct = await aesGcmEncrypt(encKey, iv, plain, aad);
+                  return { index, end, plain, packet: packBinaryChunk(id, index, iv, ct) };
+                }),
+            );
+          }
+
+          const batch = await Promise.all(tasks);
+          if (sendState.cancelled) break;
+
+          let lastEnd = 0;
+          for (const item of batch) {
+            if (sendState.cancelled) break;
+            if (isHashOwner) {
+              hasher.update(item.plain);
+            }
+            const curPeer = this.peers.get(pid);
+            if (!curPeer || curPeer.admission !== 'approved' || curPeer.dc.readyState !== 'open') {
+              return peerSentAny;
+            }
+            if (curPeer.dc.bufferedAmount > BUFFER_HIGH_WATER_BYTES) {
+              await waitBufferLow(curPeer.dc, BUFFER_LOW_THRESHOLD_BYTES, sendState);
+            }
+            if (!sendState.cancelled && curPeer.dc.readyState === 'open') {
+              curPeer.dc.send(item.packet as unknown as ArrayBufferView<ArrayBuffer>);
+              peerSentAny = true;
+              lastEnd = item.end;
+            }
+          }
+
+          if (isHashOwner && lastEnd > 0) {
+            const now = Date.now();
+            if (base + batchCount >= totalChunks || now - lastUiAt >= UI_PROGRESS_THROTTLE_MS) {
+              lastUiAt = now;
+              const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+              const speed = lastEnd / elapsed;
+              const rem = Math.max(0, file.size - lastEnd);
+              const pct = file.size > 0 ? Math.min(100, Math.round((lastEnd / file.size) * 100)) : 100;
+              this.upsertTransfer({
+                id,
+                name: cleanName,
+                size: file.size,
+                mime: file.type || 'application/octet-stream',
+                direction: 'send',
+                transferred: lastEnd,
+                pct,
+                speedBps: speed,
+                etaSec: speed > 0 ? Math.ceil(rem / speed) : null,
+                status: 'active',
+                detail: `${formatBytes(lastEnd)} / ${formatBytes(file.size)} · ${formatSpeed(speed)} · ETA ${formatEta(rem, speed)}`,
+                canCancel: true,
+                canSave: false,
+                canSaveAgain: false,
+                canFreeRam: false,
+                canDiscard: false,
+                updatedAt: now,
+              });
+            }
+          }
+        }
+        return peerSentAny;
+      };
+
+      const peerResults = await Promise.all(Array.from(sendState.peerIds).map((pid) => sendToPeer(pid)));
+      sentAnyOverall = peerResults.some(Boolean);
 
       if (!sendState.cancelled && this.activeSends.has(id)) {
         if (totalChunks > 0 && !sentAnyOverall) {
@@ -1144,12 +1384,16 @@ export class NatBeamEngine {
           this.updateTransferStatus(id, 'failed', `${formatBytes(file.size)} · Peer disconnected`, 0, false);
           return;
         }
-        const sha = await shaPromise;
+        const sha = hasher.digestHex();
         if (sendState.cancelled) return;
         for (const pid of Array.from(sendState.peerIds)) {
           const peer = this.peers.get(pid);
           if (peer && peer.admission === 'approved' && peer.dc.readyState === 'open') {
-            await this.sendControl(peer.dc, { kind: 'file:done', id, sha256: sha });
+            await this.sendControl(
+              peer.dc,
+              { kind: 'file:done', id, sha256: sha },
+              peer.sessionKey ?? this.aesKey,
+            );
           }
         }
         if (!sendState.cancelled && this.activeSends.has(id)) {
@@ -1161,7 +1405,7 @@ export class NatBeamEngine {
       for (const pid of Array.from(sendState.peerIds)) {
         const peer = this.peers.get(pid);
         if (peer && peer.admission === 'approved' && peer.dc.readyState === 'open') {
-          void this.sendControl(peer.dc, { kind: 'file:cancel', id });
+          void this.sendControl(peer.dc, { kind: 'file:cancel', id }, peer.sessionKey ?? this.aesKey);
         }
       }
       const message = err instanceof Error ? err.message : 'Transfer error';
@@ -1178,7 +1422,7 @@ export class NatBeamEngine {
         for (const pid of sendState.peerIds) {
           const peer = this.peers.get(pid);
           if (peer && peer.admission === 'approved' && peer.dc.readyState === 'open') {
-            void this.sendControl(peer.dc, { kind: 'file:cancel', id });
+            void this.sendControl(peer.dc, { kind: 'file:cancel', id }, peer.sessionKey ?? this.aesKey);
           }
         }
       }
@@ -1198,12 +1442,16 @@ export class NatBeamEngine {
     if (rec) {
       rec.cancelled = true;
       rec.chunks.length = 0;
+      if (rec.writable) {
+        void rec.writable.abort?.().catch(() => {});
+        rec.writable = null;
+      }
       this.incoming.delete(id);
       this.revokeBlob(id);
       if (!fromRemote) {
         const peer = this.peers.get(rec.peerId);
         if (peer && peer.dc.readyState === 'open') {
-          void this.sendControl(peer.dc, { kind: 'file:cancel', id });
+          void this.sendControl(peer.dc, { kind: 'file:cancel', id }, peer.sessionKey ?? this.aesKey);
         }
       }
       this.updateTransferStatus(
@@ -1216,44 +1464,113 @@ export class NatBeamEngine {
     }
   }
 
-  public saveAndClearFile(id: string): void {
-    const existing = this.transfers.get(id);
-    const url = this.blobUrls.get(id);
-    if (existing && url) {
-      this.triggerDownload(url, existing.name);
-      // Delay revoking briefly so the browser initiates the download cleanly.
-      setTimeout(() => {
-        this.revokeBlob(id);
-        const cur = this.transfers.get(id);
-        if (!cur) return;
-        this.upsertTransfer({
-          ...cur,
-          status: 'saved',
-          detail: `${formatBytes(cur.size)} · Saved & cleared from memory`,
-          blobUrl: undefined,
-          canCancel: false,
-          canSave: false,
-          canDiscard: false,
-          updatedAt: Date.now(),
-        });
-      }, 600);
-    }
+  private scheduleBlobAutoRelease(id: string): void {
+    const prev = this.blobReleaseTimers.get(id);
+    if (prev) clearTimeout(prev);
+    const timer = setTimeout(() => {
+      this.blobReleaseTimers.delete(id);
+      if (!this.blobUrls.has(id)) return;
+      this.revokeBlob(id);
+      const cur = this.transfers.get(id);
+      if (!cur) return;
+      const verifyTag = cur.verified === false ? 'Hash mismatch' : 'SHA-256 verified';
+      this.upsertTransfer({
+        ...cur,
+        status: 'saved',
+        downloadState: 'released',
+        detail: `${formatBytes(cur.size)} · Downloaded · ${verifyTag}`,
+        blobUrl: undefined,
+        canCancel: false,
+        canSave: false,
+        canSaveAgain: false,
+        canFreeRam: false,
+        canDiscard: false,
+        updatedAt: Date.now(),
+      });
+    }, BLOB_GRACE_MS);
+    this.blobReleaseTimers.set(id, timer);
   }
 
-  public discardReceivedFile(id: string): void {
-    this.revokeBlob(id);
+  public saveFile(id: string): void {
     const existing = this.transfers.get(id);
-    if (!existing) return;
+    const url = this.blobUrls.get(id);
+    if (!existing || !url) return;
+    triggerAnchorDownload(url, sanitizeDownloadName(existing.name));
+    const verifyTag = existing.verified === false ? 'Hash mismatch' : 'SHA-256 verified';
     this.upsertTransfer({
       ...existing,
-      status: 'discarded',
-      detail: `${formatBytes(existing.size)} · Memory freed`,
-      blobUrl: undefined,
+      status: 'saved',
+      downloadState: 'downloaded',
+      detail: `${formatBytes(existing.size)} · Downloaded · ${verifyTag}`,
       canCancel: false,
       canSave: false,
+      canSaveAgain: true,
+      canFreeRam: true,
       canDiscard: false,
       updatedAt: Date.now(),
     });
+    // Safe 10-minute grace window so slow/mobile downloads never break.
+    this.scheduleBlobAutoRelease(id);
+  }
+
+  public saveAndClearFile(id: string): void {
+    this.saveFile(id);
+  }
+
+  public releaseReceivedFile(id: string): void {
+    this.revokeBlob(id);
+    const existing = this.transfers.get(id);
+    if (!existing) return;
+    const wasDownloaded = existing.downloadState === 'downloaded' || existing.status === 'saved';
+    const verifyTag = existing.verified === false ? 'Hash mismatch' : 'SHA-256 verified';
+    this.upsertTransfer({
+      ...existing,
+      status: wasDownloaded ? 'saved' : 'discarded',
+      downloadState: 'released',
+      detail: wasDownloaded
+        ? `${formatBytes(existing.size)} · Downloaded · ${verifyTag}`
+        : `${formatBytes(existing.size)} · Memory freed`,
+      blobUrl: undefined,
+      canCancel: false,
+      canSave: false,
+      canSaveAgain: false,
+      canFreeRam: false,
+      canDiscard: false,
+      updatedAt: Date.now(),
+    });
+  }
+
+  public discardReceivedFile(id: string): void {
+    this.releaseReceivedFile(id);
+  }
+
+  public async streamIncomingToDisk(id: string): Promise<boolean> {
+    const rec = this.incoming.get(id);
+    if (!rec || rec.cancelled || rec.writable || !supportsSaveFilePicker()) return false;
+    const handle = await promptSaveFileHandle(sanitizeDownloadName(rec.name));
+    if (!handle) return false;
+    try {
+      const writable = await handle.createWritable({ keepExistingData: false });
+      rec.writable = writable;
+      rec.savedToDisk = true;
+      // Flush any chunks already buffered in RAM directly to disk and free them.
+      for (let i = 0; i < rec.chunks.length; i++) {
+        const chunk = rec.chunks[i];
+        if (!chunk) continue;
+        const pos = i * rec.chunkSize;
+        rec.writeChain = rec.writeChain.then(() =>
+          writable.write({ type: 'write', position: pos, data: chunk }),
+        );
+        rec.chunks[i] = null;
+      }
+      await rec.writeChain;
+      this.emit();
+      return true;
+    } catch {
+      rec.writable = null;
+      rec.savedToDisk = false;
+      return false;
+    }
   }
 
   public clearFinishedTransfers(): void {
@@ -1328,8 +1645,11 @@ export class NatBeamEngine {
         return;
       }
       if (parsed.kind === 'NB1') {
+        this.stopConnections();
+        this.cleanupEphemeralTransfers();
         this.sessionClosed = false;
         this.isHost = false;
+        this.blockedReason = '';
         persistHostRoom(null);
         persistHostIdentity(null);
 
@@ -1341,11 +1661,15 @@ export class NatBeamEngine {
         }
         if (parsed.hostPub) {
           this.pinnedHostPub = parsed.hostPub;
+          this.pinnedHostFp = computeHostFingerprintB64u(parsed.hostPub);
         }
-        if (!this.identity) {
-          this.identity = await generateIdentityKeypair();
-          this.identityPrivJwk = await exportIdentityPrivateJwk(this.identity.privateKey);
-        }
+        this.identity = await generateIdentityKeypair();
+        this.identityPrivJwk = await exportIdentityPrivateJwk(this.identity.privateKey);
+        this.ecdhKeypair = await generateEcdhKeypair();
+        this.ecdhSig = await signPayloadBytes(
+          this.identity.privateKey,
+          canonicalEcdhBindingPayload(this.room, this.identity.pubB64u, this.ecdhKeypair.pubB64u),
+        );
         this.updateAddressBar();
 
         const pc = new RTCPeerConnection(buildRtcConfig(this.settings.turn));
@@ -1544,6 +1868,7 @@ export class NatBeamEngine {
         lastSeenAt: now,
         lastPingSentAt: 0,
         lastHostSeq: 0,
+        sessionKey: null,
       });
       this.emit();
       await this.sendControl(dc, {
@@ -1556,6 +1881,9 @@ export class NatBeamEngine {
         createdAt: this.roomCreatedAt,
         instanceId: this.myInstanceId,
         pub: this.identity?.pubB64u ?? '',
+        ...(this.ecdhKeypair && this.ecdhSig
+          ? { ecdhPub: this.ecdhKeypair.pubB64u, ecdhSig: this.ecdhSig }
+          : {}),
       });
     };
 
@@ -1591,9 +1919,10 @@ export class NatBeamEngine {
       if (rec.cancelled || unpacked.idx < 0 || unpacked.idx >= rec.total) return;
 
       let plain: Uint8Array;
+      const chunkKey = peer.sessionKey ?? this.aesKey;
       try {
         plain = await aesGcmDecrypt(
-          this.aesKey,
+          chunkKey,
           unpacked.iv,
           unpacked.ct,
           chunkAadBytes(unpacked.id, unpacked.idx),
@@ -1601,6 +1930,10 @@ export class NatBeamEngine {
       } catch {
         rec.cancelled = true;
         rec.chunks.length = 0;
+        if (rec.writable) {
+          void rec.writable.abort?.().catch(() => {});
+          rec.writable = null;
+        }
         this.incoming.delete(unpacked.id);
         this.updateTransferStatus(
           unpacked.id,
@@ -1613,7 +1946,34 @@ export class NatBeamEngine {
       }
 
       if (rec.cancelled || !this.incoming.has(unpacked.id)) return;
-      if (!rec.chunks[unpacked.idx]) {
+      if (rec.nextHashIdx === unpacked.idx) {
+        rec.hasher.update(plain);
+        rec.nextHashIdx++;
+        // Advance hash across any contiguous out-of-order chunks still in RAM.
+        while (rec.nextHashIdx < rec.total && rec.chunks[rec.nextHashIdx]) {
+          rec.hasher.update(rec.chunks[rec.nextHashIdx]!);
+          if (rec.writable) {
+            const flushIdx = rec.nextHashIdx;
+            const flushData = rec.chunks[flushIdx]!;
+            const pos = flushIdx * rec.chunkSize;
+            rec.writeChain = rec.writeChain.then(() =>
+              rec.writable!.write({ type: 'write', position: pos, data: flushData }),
+            );
+            rec.chunks[flushIdx] = null;
+          }
+          rec.nextHashIdx++;
+        }
+      }
+
+      if (rec.writable && rec.nextHashIdx > unpacked.idx) {
+        const pos = unpacked.idx * rec.chunkSize;
+        const copy = plain;
+        rec.writeChain = rec.writeChain.then(() =>
+          rec.writable!.write({ type: 'write', position: pos, data: copy }),
+        );
+        rec.got++;
+        rec.bytes += plain.byteLength;
+      } else if (!rec.chunks[unpacked.idx]) {
         rec.chunks[unpacked.idx] = plain;
         rec.got++;
         rec.bytes += plain.byteLength;
@@ -1637,9 +1997,11 @@ export class NatBeamEngine {
           speedBps: speed,
           etaSec: speed > 0 ? Math.ceil(rem / speed) : null,
           status: 'active',
-          detail: `${formatBytes(rec.bytes)} / ${formatBytes(rec.size)} · ${formatSpeed(speed)} · ETA ${formatEta(rem, speed)}`,
+          detail: `${formatBytes(rec.bytes)} / ${formatBytes(rec.size)} · ${formatSpeed(speed)} · ETA ${formatEta(rem, speed)}${rec.savedToDisk ? ' · disk' : ''}`,
           canCancel: true,
           canSave: false,
+          canSaveAgain: false,
+          canFreeRam: false,
           canDiscard: false,
           updatedAt: now,
         });
@@ -1692,7 +2054,16 @@ export class NatBeamEngine {
       try {
         let msg: ControlMessage;
         try {
-          msg = await decryptControlMessage(this.aesKey, envelope);
+          // Try per-peer ECDH session key first when established; fallback to room key for pre-admission / legacy messages.
+          if (peer?.sessionKey) {
+            try {
+              msg = await decryptControlMessage(peer.sessionKey, envelope);
+            } catch {
+              msg = await decryptControlMessage(this.aesKey, envelope);
+            }
+          } else {
+            msg = await decryptControlMessage(this.aesKey, envelope);
+          }
         } catch {
           this.notice = {
             id: generateUuid(),
@@ -1746,6 +2117,38 @@ export class NatBeamEngine {
           peer.pub = remotePub;
           peer.verified = true;
 
+          // Optional forward-secret ECDH session key upgrade (signed by peer's ECDSA identity key).
+          if (
+            this.ecdhKeypair &&
+            this.identity?.pubB64u &&
+            typeof msg.ecdhPub === 'string' &&
+            typeof msg.ecdhSig === 'string' &&
+            msg.ecdhPub.trim() &&
+            msg.ecdhSig.trim()
+          ) {
+            const sigOk = await verifyPayloadBytes(
+              remotePub,
+              canonicalEcdhBindingPayload(this.room, remotePub, msg.ecdhPub.trim()),
+              msg.ecdhSig.trim(),
+            );
+            if (sigOk) {
+              try {
+                const shared = await deriveEcdhSharedX32(
+                  this.ecdhKeypair.privateKey,
+                  msg.ecdhPub.trim(),
+                );
+                peer.sessionKey = await derivePairSessionKey(
+                  this.room,
+                  shared,
+                  this.identity.pubB64u,
+                  remotePub,
+                );
+              } catch {
+                peer.sessionKey = null;
+              }
+            }
+          }
+
           if (this.identity?.pubB64u) {
             peer.sasWords = await computePairwiseSasWords(
               this.room,
@@ -1780,8 +2183,11 @@ export class NatBeamEngine {
             return;
           }
 
-          // If we have a pinned hostPub and this remote claims host with a different key, reject it.
-          if (!this.isHost && peer.remoteIsHost && this.pinnedHostPub && remotePub !== this.pinnedHostPub) {
+          // Verify host identity against either full pinned pubkey (&h=) or compact fingerprint (&hf=).
+          const remoteFp = computeHostFingerprintB64u(remotePub);
+          const pubMismatch = this.pinnedHostPub && remotePub !== this.pinnedHostPub;
+          const fpMismatch = this.pinnedHostFp && remoteFp !== this.pinnedHostFp;
+          if (!this.isHost && peer.remoteIsHost && (pubMismatch || fpMismatch)) {
             this.notice = {
               id: generateUuid(),
               tone: 'error',
@@ -1821,6 +2227,7 @@ export class NatBeamEngine {
           if (m.seq <= peer.lastHostSeq) return;
           if (m.hostPub !== peer.pub) return;
           if (this.pinnedHostPub && m.hostPub !== this.pinnedHostPub) return;
+          if (this.pinnedHostFp && computeHostFingerprintB64u(m.hostPub) !== this.pinnedHostFp) return;
 
           const ok = await verifyPayloadBytes(
             m.hostPub,
@@ -1848,6 +2255,7 @@ export class NatBeamEngine {
           peer.lastHostSeq = m.seq;
           if (!this.pinnedHostPub) {
             this.pinnedHostPub = m.hostPub;
+            this.pinnedHostFp = computeHostFingerprintB64u(m.hostPub);
           }
 
           if (msg.kind === 'host:approved') {
@@ -1891,28 +2299,47 @@ export class NatBeamEngine {
         }
 
         if (msg.kind === 'file:cancel') {
-          await this.cancelTransfer(String(msg.id || ''), true);
+          const cid = String(msg.id || '');
+          const recv = this.incoming.get(cid);
+          const send = this.activeSends.get(cid);
+          // Ownership check: only the owning sender/recipient may cancel a transfer.
+          if (recv && recv.peerId !== sessionId) return;
+          if (send && !send.peerIds.has(sessionId)) return;
+          await this.cancelTransfer(cid, true);
           return;
         }
 
         if (msg.kind === 'file:offer') {
           const size = Math.max(0, Number(msg.size || 0));
-          const fallbackChunk =
+          const chunkSize =
             typeof msg.chunkSize === 'number' && msg.chunkSize > 0
               ? msg.chunkSize
               : computeChunkSize(null);
-          const rawTotal = Math.max(0, Number(msg.totalChunks || 0));
-          const total = rawTotal > 0 ? rawTotal : size > 0 ? Math.ceil(size / fallbackChunk) : 0;
+          const rawTotal = Number(msg.totalChunks ?? (size > 0 ? Math.ceil(size / chunkSize) : 0));
+          const total = rawTotal >= 0 ? rawTotal : 0;
+          if (!validateFileOffer(size, chunkSize, total)) {
+            this.notice = {
+              id: generateUuid(),
+              tone: 'warn',
+              title: 'Rejected malformed file offer',
+              message: 'A peer sent invalid file size or chunk metadata.',
+            };
+            this.emit();
+            return;
+          }
           const name = sanitizeFileName(msg.name || 'file.bin');
           this.incoming.set(msg.id, {
             peerId: sessionId,
             name,
             size,
             mime: msg.mime || 'application/octet-stream',
+            chunkSize,
             sha256: String(msg.sha256 || ''),
             hasDone: Boolean(msg.sha256),
             total,
             chunks: new Array(total).fill(null),
+            hasher: new Sha256(),
+            nextHashIdx: 0,
             got: 0,
             bytes: 0,
             startedAt: Date.now(),
@@ -1920,6 +2347,9 @@ export class NatBeamEngine {
             cancelled: false,
             awaitingDone: false,
             finalizing: false,
+            writable: null,
+            writeChain: Promise.resolve(),
+            savedToDisk: false,
           });
           this.upsertTransfer({
             id: msg.id,
@@ -1935,6 +2365,8 @@ export class NatBeamEngine {
             detail: `0 B / ${formatBytes(size)} · Starting`,
             canCancel: true,
             canSave: false,
+            canSaveAgain: false,
+            canFreeRam: false,
             canDiscard: false,
             updatedAt: Date.now(),
           });
@@ -1953,7 +2385,7 @@ export class NatBeamEngine {
 
         if (msg.kind === 'file:done') {
           const rec = this.incoming.get(msg.id);
-          if (!rec || rec.cancelled) return;
+          if (!rec || rec.cancelled || rec.peerId !== sessionId) return;
           rec.sha256 = String(msg.sha256 || '');
           rec.hasDone = true;
           if (rec.got >= rec.total) {
@@ -1963,7 +2395,14 @@ export class NatBeamEngine {
         }
 
         if (msg.kind === 'file:verified') {
-          this.activeSends.delete(msg.id);
+          const send = this.activeSends.get(msg.id);
+          if (send && !send.peerIds.has(sessionId)) return;
+          if (send) {
+            send.peerIds.delete(sessionId);
+            if (send.peerIds.size === 0) {
+              this.activeSends.delete(msg.id);
+            }
+          }
           const ok = Boolean(msg.verified);
           const existing = this.transfers.get(msg.id);
           const size = existing?.size ?? 0;
@@ -1988,75 +2427,110 @@ export class NatBeamEngine {
     };
   }
 
-  private triggerDownload(url: string, fileName: string): void {
-    try {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = fileName;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-    } catch {
-      // User can tap Save manually
-    }
-  }
-
   private async finalizeIncoming(id: string, dc: RTCDataChannel): Promise<void> {
     const rec = this.incoming.get(id);
     if (!rec || rec.cancelled || rec.finalizing) return;
     rec.finalizing = true;
+    const peer = this.peers.get(rec.peerId);
+    const ctrlKey = peer?.sessionKey ?? this.aesKey;
 
     try {
-      const merged = new Uint8Array(rec.size);
-      let offset = 0;
-      for (let i = 0; i < rec.chunks.length; i++) {
-        const chunk = rec.chunks[i];
+      // Hash any remaining out-of-order chunks sequentially without merging into a giant RAM copy.
+      while (rec.nextHashIdx < rec.total) {
+        const chunk = rec.chunks[rec.nextHashIdx];
         if (chunk) {
-          merged.set(chunk, offset);
-          offset += chunk.byteLength;
-          rec.chunks[i] = null;
+          rec.hasher.update(chunk);
+          if (rec.writable) {
+            const pos = rec.nextHashIdx * rec.chunkSize;
+            rec.writeChain = rec.writeChain.then(() =>
+              rec.writable!.write({ type: 'write', position: pos, data: chunk }),
+            );
+            rec.chunks[rec.nextHashIdx] = null;
+          }
         }
+        rec.nextHashIdx++;
       }
-      rec.chunks.length = 0;
+
+      if (rec.writable) {
+        await rec.writeChain;
+        await rec.writable.close();
+        rec.writable = null;
+      }
 
       const useSha = Boolean(rec.sha256);
-      const verified = useSha ? (await sha256Hex(merged)) === rec.sha256 : offset === rec.size;
+      const computedHex = rec.hasher.digestHex();
+      const verified = useSha ? computedHex === rec.sha256 : rec.bytes === rec.size;
       if (rec.cancelled || !this.incoming.has(id)) return;
       this.incoming.delete(id);
 
       if (!verified) {
+        rec.chunks.length = 0;
         this.updateTransferStatus(
           id,
           'mismatch',
-          `${formatBytes(rec.size)} · Hash mismatch · discarded`,
+          `${formatBytes(rec.size)} · Checksum mismatch · discarded`,
           100,
           false,
         );
-        await this.sendControl(dc, {
-          kind: 'file:verified',
-          id,
-          verified: false,
-          mode: useSha ? 'sha256' : 'gcm',
-        });
+        await this.sendControl(
+          dc,
+          { kind: 'file:verified', id, verified: false, mode: useSha ? 'sha256' : 'gcm' },
+          ctrlKey,
+        );
         return;
       }
 
-      const blob = new Blob([merged], { type: rec.mime });
+      const verifyLabel = useSha ? 'SHA-256 verified' : 'Verified (AES-GCM)';
+
+      if (rec.savedToDisk) {
+        rec.chunks.length = 0;
+        this.upsertTransfer({
+          id,
+          name: rec.name,
+          size: rec.size,
+          mime: rec.mime,
+          direction: 'receive',
+          transferred: rec.size,
+          pct: 100,
+          speedBps: 0,
+          etaSec: null,
+          status: 'saved',
+          downloadState: 'saved_to_disk',
+          verified: true,
+          detail: `${formatBytes(rec.size)} · Saved to disk · ${verifyLabel}`,
+          canCancel: false,
+          canSave: false,
+          canSaveAgain: false,
+          canFreeRam: false,
+          canDiscard: false,
+          updatedAt: Date.now(),
+        });
+        await this.sendControl(
+          dc,
+          { kind: 'file:verified', id, verified: true, mode: useSha ? 'sha256' : 'gcm' },
+          ctrlKey,
+        );
+        return;
+      }
+
+      // Zero-copy Blob construction straight from chunk array (avoids allocating a second giant Uint8Array).
+      const blobParts = rec.chunks.filter((c): c is Uint8Array => c !== null) as BlobPart[];
+      rec.chunks.length = 0;
+      const blob = new Blob(blobParts, { type: rec.mime });
       const url = URL.createObjectURL(blob);
       this.blobUrls.set(id, url);
 
-      let autoSaved = false;
-      if (this.settings.autoSaveFiles) {
+      let downloadState: DownloadState = 'pending';
+      if (this.settings.downloadMode === 'auto') {
         try {
-          this.triggerDownload(url, rec.name);
-          autoSaved = true;
+          triggerAnchorDownload(url, sanitizeDownloadName(rec.name));
+          downloadState = 'downloaded';
+          this.scheduleBlobAutoRelease(id);
         } catch {
-          // ignore
+          downloadState = 'pending';
         }
       }
 
-      const baseLabel = useSha ? 'SHA-256 verified' : 'Verified (AES-GCM)';
       this.upsertTransfer({
         id,
         name: rec.name,
@@ -2067,23 +2541,30 @@ export class NatBeamEngine {
         pct: 100,
         speedBps: 0,
         etaSec: null,
-        status: autoSaved ? 'saved' : useSha ? 'verified' : 'verified_gcm',
-        detail: `${formatBytes(rec.size)} · ${autoSaved ? `${baseLabel} · auto-saved (in memory)` : `${baseLabel} · waiting to save`}`,
+        status: downloadState === 'downloaded' ? 'saved' : useSha ? 'verified' : 'verified_gcm',
+        downloadState,
+        verified: true,
+        detail: `${formatBytes(rec.size)} · ${downloadState === 'downloaded' ? `Downloaded · ${verifyLabel}` : `Ready to save · ${verifyLabel}`}`,
         blobUrl: url,
         canCancel: false,
-        canSave: true,
-        canDiscard: true,
+        canSave: downloadState === 'pending',
+        canSaveAgain: downloadState === 'downloaded',
+        canFreeRam: downloadState === 'downloaded',
+        canDiscard: downloadState === 'pending',
         updatedAt: Date.now(),
       });
 
-      await this.sendControl(dc, {
-        kind: 'file:verified',
-        id,
-        verified: true,
-        mode: useSha ? 'sha256' : 'gcm',
-      });
+      await this.sendControl(
+        dc,
+        { kind: 'file:verified', id, verified: true, mode: useSha ? 'sha256' : 'gcm' },
+        ctrlKey,
+      );
     } catch (err) {
       rec.chunks.length = 0;
+      if (rec.writable) {
+        void rec.writable.abort?.().catch(() => {});
+        rec.writable = null;
+      }
       this.incoming.delete(id);
       this.revokeBlob(id);
       const message = err instanceof Error ? err.message : 'Verification error';
@@ -2125,10 +2606,21 @@ export class NatBeamEngine {
     }
   }
 
-  private async sendControl(dc: RTCDataChannel, payload: ControlMessage): Promise<void> {
-    if (!this.aesKey || dc.readyState !== 'open') return;
-    const envelope = await encryptControlMessage(this.aesKey, payload);
-    dc.send(JSON.stringify(envelope));
+  private async sendControl(
+    dc: RTCDataChannel,
+    payload: ControlMessage,
+    overrideKey?: CryptoKey | null,
+  ): Promise<void> {
+    const key = overrideKey ?? this.aesKey;
+    if (!key || dc.readyState !== 'open') return;
+    const envelope = await encryptControlMessage(key, payload);
+    // Re-check readyState after async AES-GCM encryption to avoid throwing on a closing channel.
+    if (dc.readyState !== 'open') return;
+    try {
+      dc.send(JSON.stringify(envelope));
+    } catch {
+      // Ignore send on closed/closing channel
+    }
   }
 
   private stopConnections(): void {
@@ -2216,6 +2708,10 @@ export class NatBeamEngine {
       st.cancelled = true;
     }
     this.activeSends.clear();
+    for (const timer of this.blobReleaseTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.blobReleaseTimers.clear();
     for (const url of this.blobUrls.values()) {
       try {
         URL.revokeObjectURL(url);
@@ -2227,6 +2723,11 @@ export class NatBeamEngine {
   }
 
   private revokeBlob(id: string): void {
+    const timer = this.blobReleaseTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.blobReleaseTimers.delete(id);
+    }
     const url = this.blobUrls.get(id);
     if (url) {
       try {
@@ -2252,6 +2753,7 @@ export class NatBeamEngine {
   ): void {
     const existing = this.transfers.get(id);
     if (!existing) return;
+    const keepActions = status === 'saved' || status === 'verified' || status === 'verified_gcm';
     this.upsertTransfer({
       ...existing,
       status,
@@ -2260,8 +2762,10 @@ export class NatBeamEngine {
       speedBps: 0,
       etaSec: null,
       canCancel,
-      canSave: status === 'saved' || status === 'verified' || status === 'verified_gcm' ? existing.canSave : false,
-      canDiscard: status === 'saved' || status === 'verified' || status === 'verified_gcm' ? existing.canDiscard : false,
+      canSave: keepActions ? existing.canSave : false,
+      canSaveAgain: keepActions ? existing.canSaveAgain : false,
+      canFreeRam: keepActions ? existing.canFreeRam : false,
+      canDiscard: keepActions ? existing.canDiscard : false,
       updatedAt: Date.now(),
     });
   }
@@ -2270,7 +2774,8 @@ export class NatBeamEngine {
     if (typeof location === 'undefined') return;
     if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
     try {
-      const hostPart = this.pinnedHostPub ? `&h=${encodeURIComponent(this.pinnedHostPub)}` : '';
+      const fp = this.pinnedHostFp || computeHostFingerprintB64u(this.pinnedHostPub);
+      const hostPart = fp ? `&hf=${encodeURIComponent(fp)}` : '';
       history.replaceState(
         null,
         '',

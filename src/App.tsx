@@ -66,14 +66,14 @@ export default function App() {
     const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
     const bootRoom = searchParams.get('room');
     const bootKey = hashParams.get('k') || undefined;
-    const bootHostPub = hashParams.get('h') || null;
+    const bootHostPin = hashParams.get('h') || hashParams.get('hf') || null;
     const savedHostRoom = loadPersistedHostRoom();
     const normalizedBoot = bootRoom ? normalizeRoomCode(bootRoom) : '';
     const bootAsHost = Boolean(
       !normalizedBoot || (savedHostRoom && savedHostRoom === normalizedBoot),
     );
 
-    void engine.startSwarm(normalizedBoot || generateRoomCode(), bootKey, bootAsHost, bootHostPub);
+    void engine.startSwarm(normalizedBoot || generateRoomCode(), bootKey, bootAsHost, bootHostPin);
 
     const onOnline = () => setIsOffline(false);
     const onOffline = () => setIsOffline(true);
@@ -101,8 +101,8 @@ export default function App() {
 
   const inviteUrl = useMemo(() => {
     if (!snap?.room || !snap?.keyRaw) return '';
-    return buildInviteUrl(settings.webBaseUrl, snap.room, snap.keyRaw, snap.hostPub || null);
-  }, [settings.webBaseUrl, snap?.room, snap?.keyRaw, snap?.hostPub]);
+    return buildInviteUrl(settings.webBaseUrl, snap.room, snap.keyRaw, snap.hostFp || snap.hostPub || null);
+  }, [settings.webBaseUrl, snap?.room, snap?.keyRaw, snap?.hostFp, snap?.hostPub]);
 
   const approvedCount = snap
     ? snap.peers.filter((p) => p.verified && p.admission === 'approved').length
@@ -122,9 +122,23 @@ export default function App() {
     }
   }, [inviteUrl]);
 
+  const handleCopyRoomCode = useCallback(async (): Promise<boolean> => {
+    if (!snap?.room) return false;
+    try {
+      await navigator.clipboard.writeText(snap.room);
+      return true;
+    } catch {
+      return false;
+    }
+  }, [snap?.room]);
+
   const handleShowPairQr = useCallback(() => {
     if (!snap || !inviteUrl) return;
-    const sas = snap.sasWords.length >= 2 ? `Verify: ${snap.sasWords[0]}-${snap.sasWords[1]}` : '';
+    const sas = snap.sasWords.length >= 4
+      ? `Verify: ${snap.sasWords[0]}-${snap.sasWords[1]}-${snap.sasWords[2]}-${snap.sasWords[3]}`
+      : snap.sasWords.length >= 2
+        ? `Verify: ${snap.sasWords.join('-')}`
+        : '';
     setQrState({
       open: true,
       title: 'Scan to join',
@@ -148,15 +162,18 @@ export default function App() {
     });
   }, []);
 
-  const handleJoinRoom = useCallback((roomCode: string, key: string | null, hostPub: string | null) => {
+  const handleJoinRoom = useCallback((roomCode: string, key: string, hostPin: string | null) => {
     const engine = engineRef.current;
     if (!engine) return;
-    void engine.startSwarm(roomCode, key ?? snap?.keyRaw, false, hostPub);
-  }, [snap?.keyRaw]);
+    void engine.startSwarm(roomCode, key, false, hostPin);
+  }, []);
+
+  const [scanError, setScanError] = useState('');
 
   const handleQrScanned = useCallback(
     (rawText: string) => {
       setScannerOpen(false);
+      setScanError('');
       const trimmed = rawText.trim();
       if (trimmed.startsWith('NB1:') || trimmed.startsWith('NB2:')) {
         void engineRef.current?.applyDirectSignal(trimmed);
@@ -169,14 +186,18 @@ export default function App() {
       }
       const parsed = parseInviteInput(trimmed);
       if (parsed) {
-        void engineRef.current?.startSwarm(parsed.room, parsed.key ?? snap?.keyRaw, false, parsed.hostPub);
+        if (!parsed.hasKey || !parsed.key) {
+          setScanError('Scanned code is missing the encryption key (#k=). Ask the host to display the full invite QR.');
+          return;
+        }
+        void engineRef.current?.startSwarm(parsed.room, parsed.key, false, parsed.hostPub || parsed.hostFp);
         return;
       }
       if (/^https?:\/\//i.test(trimmed)) {
         window.location.href = trimmed;
       }
     },
-    [snap?.keyRaw],
+    [],
   );
 
   const handleSaveSettings = useCallback((next: AppSettings, reconnect: boolean) => {
@@ -286,6 +307,25 @@ export default function App() {
           </div>
         )}
 
+        {scanError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-warn-soft px-4 py-3 text-xs text-amber-900"
+          >
+            <span>
+              <strong>Invalid invite QR: </strong>
+              {scanError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setScanError('')}
+              className="font-semibold underline cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
         {snap?.notice && (
           <div
             role="alert"
@@ -354,6 +394,7 @@ export default function App() {
               sasWords={snap.sasWords}
               isHost={snap.isHost}
               onCopyLink={handleCopyLink}
+              onCopyRoomCode={handleCopyRoomCode}
               onShowQr={handleShowPairQr}
               onScanQr={() => setScannerOpen(true)}
               onJoinRoom={handleJoinRoom}
@@ -369,11 +410,13 @@ export default function App() {
                   canSend={canSend}
                   isHost={snap.isHost}
                   hasPendingGuest={hasPendingGuest}
+                  supportsDiskStream={snap.supportsDiskStream}
                   transfers={snap.transfers}
                   onSendFiles={(files) => void engineRef.current?.sendFiles(files)}
                   onCancelTransfer={(id) => void engineRef.current?.cancelTransfer(id, false)}
-                  onSaveAndClearTransfer={(id) => engineRef.current?.saveAndClearFile(id)}
-                  onDiscardTransfer={(id) => engineRef.current?.discardReceivedFile(id)}
+                  onSaveTransfer={(id) => engineRef.current?.saveFile(id)}
+                  onFreeRamTransfer={(id) => engineRef.current?.releaseReceivedFile(id)}
+                  onStreamToDisk={(id) => void engineRef.current?.streamIncomingToDisk(id)}
                   onClearFinished={() => engineRef.current?.clearFinishedTransfers()}
                 />
 
@@ -472,6 +515,16 @@ export default function App() {
       <SettingsSheet
         open={settingsOpen}
         settings={settings}
+        natCheck={snap?.natCheck ?? {
+          status: 'idle',
+          localIps: [],
+          publicIp: null,
+          natType: '',
+          relaySeen: false,
+          detail: '',
+          checkedAt: 0,
+        }}
+        onRunNatCheck={() => void engineRef.current?.testNetworkNat()}
         onSave={handleSaveSettings}
         onClearCache={handleClearCache}
         onClose={() => setSettingsOpen(false)}

@@ -232,3 +232,74 @@ export async function computeSasWords(
     SAS_WORDS[digest[3] % SAS_WORDS.length],
   ];
 }
+
+export interface EcdhKeyPair {
+  privateKey: CryptoKey;
+  publicKey: CryptoKey;
+  pubB64u: string;
+}
+
+export async function generateEcdhKeypair(): Promise<EcdhKeyPair> {
+  const kp = await getSubtle().generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits'],
+  );
+  const rawPub = new Uint8Array(await getSubtle().exportKey('raw', kp.publicKey));
+  if (rawPub.byteLength !== 65 || rawPub[0] !== 0x04) {
+    throw new Error('Unexpected ECDH P-256 public key encoding');
+  }
+  return {
+    privateKey: kp.privateKey,
+    publicKey: kp.publicKey,
+    pubB64u: toBase64Url(rawPub),
+  };
+}
+
+export async function deriveEcdhSharedX32(
+  privateKey: CryptoKey,
+  remoteEcdhPubB64u: string,
+): Promise<Uint8Array> {
+  const raw = fromBase64Url(remoteEcdhPubB64u);
+  if (raw.byteLength !== 65 || raw[0] !== 0x04) {
+    throw new Error('Invalid ECDH P-256 public key');
+  }
+  const remotePub = await getSubtle().importKey(
+    'raw',
+    raw as BufferSource,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    [],
+  );
+  const bits = await getSubtle().deriveBits(
+    { name: 'ECDH', public: remotePub },
+    privateKey,
+    256,
+  );
+  return new Uint8Array(bits);
+}
+
+/**
+ * Derives a forward-secret per-pair AES-256-GCM session key using the exact same
+ * domain separation as Android's NatBeamCrypto.derivePairSessionKey and offline_index.html.
+ */
+export async function derivePairSessionKey(
+  roomCode: string,
+  sharedX32: Uint8Array,
+  pubA: string,
+  pubB: string,
+): Promise<CryptoKey> {
+  const [lo, hi] = [pubA, pubB].sort();
+  const input = TEXT_ENCODER.encode(
+    `natbeam-pair-key-v2|${roomCode.trim().toUpperCase()}|${toBase64Url(sharedX32)}|${lo}|${hi}`,
+  );
+  const keyBytes = new Uint8Array(await getSubtle().digest('SHA-256', input as BufferSource));
+  return getSubtle().importKey(
+    'raw',
+    keyBytes as BufferSource,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+

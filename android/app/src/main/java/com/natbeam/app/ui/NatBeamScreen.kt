@@ -1317,11 +1317,21 @@ private fun PeersCard(
                                     Text("Pending", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = NatBeamColors.WarnAmber)
                                 }
                                 Spacer(Modifier.height(4.dp))
+                                if (peer.isIpOnlyPaired) {
+                                    Text(
+                                        "IP-only pairing · compare these 4 words on both screens before accepting:",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = NatBeamColors.WarnAmber
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                }
                                 Text(
-                                    "Verify: ${peer.sasWords.ifBlank { "—" }} · approve to enable files and clipboard.",
-                                    fontSize = 12.sp,
+                                    "Verify: ${peer.sasWords.ifBlank { "—" }}${if (peer.isIpOnlyPaired) "" else " · approve to enable files and clipboard."}",
+                                    fontSize = if (peer.isIpOnlyPaired) 13.sp else 12.sp,
+                                    fontWeight = if (peer.isIpOnlyPaired) FontWeight.Bold else FontWeight.Normal,
                                     fontFamily = FontFamily.Monospace,
-                                    color = NatBeamColors.InkSecondary
+                                    color = if (peer.isIpOnlyPaired) NatBeamColors.InkDark else NatBeamColors.InkSecondary
                                 )
                                 Spacer(Modifier.height(12.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

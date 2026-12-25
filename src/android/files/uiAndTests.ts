@@ -721,9 +721,10 @@ class NatBeamViewModel(
     private val createdAt = System.currentTimeMillis()
     private var peerId = NatBeamProtocol.generatePeerId()
 
-    private val identityKeyPair: KeyPair = NatBeamCrypto.generateP256KeyPair()
-    private val identityPubB64u: String = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(identityKeyPair.public)
+    private var identityKeyPair: KeyPair = NatBeamCrypto.generateP256KeyPair()
+    private var identityPubB64u: String = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(identityKeyPair.public)
     private var pinnedHostPub: String? = null
+    private var pinnedHostFp: String? = null
     private val hostSeq = AtomicLong(0L)
     private var sessionClosed: Boolean = false
     private var lastTrackerReconnectMs: Long = 0L
@@ -791,6 +792,36 @@ class NatBeamViewModel(
         }
     }
 
+    private fun restoreOrPersistHostIdentity(room: String) {
+        val saved = settingsStore.loadHostIdentity(room)
+        if (saved != null) {
+            val restored = runCatching {
+                val kf = java.security.KeyFactory.getInstance("EC")
+                val priv = kf.generatePrivate(java.security.spec.PKCS8EncodedKeySpec(NatBeamCrypto.decodeBase64Url(saved.privPkcs8B64u)))
+                val pub = NatBeamCrypto.decodeUncompressedP256PublicKeyB64u(saved.pubB64u)
+                KeyPair(pub, priv)
+            }.getOrNull()
+            if (restored != null) {
+                identityKeyPair = restored
+                identityPubB64u = saved.pubB64u
+                hostSeq.set(saved.seq)
+                return
+            }
+        }
+        val privBytes = identityKeyPair.private.encoded
+        if (privBytes != null && privBytes.isNotEmpty()) {
+            settingsStore.saveHostIdentity(room, identityPubB64u, NatBeamCrypto.encodeBase64Url(privBytes), hostSeq.get())
+        }
+    }
+
+    private fun persistHostSeq() {
+        if (!isHostRole || roomCode.isBlank()) return
+        val privBytes = identityKeyPair.private.encoded
+        if (privBytes != null && privBytes.isNotEmpty()) {
+            settingsStore.saveHostIdentity(roomCode, identityPubB64u, NatBeamCrypto.encodeBase64Url(privBytes), hostSeq.get())
+        }
+    }
+
     private fun keyFor(session: PeerSession): ByteArray = session.sessionKeyBytes ?: roomKeyBytes
 
     fun currentInviteUrl(): String =
@@ -798,7 +829,7 @@ class NatBeamViewModel(
             _uiState.value.settings.webBaseUrl,
             roomCode,
             roomKeyB64u,
-            if (isHostRole) identityPubB64u else pinnedHostPub
+            if (isHostRole) identityPubB64u else (pinnedHostPub ?: pinnedHostFp)
         )
 
     fun startRoom(
@@ -806,6 +837,7 @@ class NatBeamViewModel(
         keyB64u: String?,
         asHost: Boolean,
         hostPubB64u: String? = null,
+        hostFpB64u: String? = null,
         onLanReady: (() -> Unit)? = null
     ) {
         val normalized = NatBeamProtocol.normalizeRoomCode(code)
@@ -819,9 +851,13 @@ class NatBeamViewModel(
         if (isHostRole) {
             savedStateHandle["host_room_code"] = normalized
             savedStateHandle["host_room_key"] = encodedKey
+            restoreOrPersistHostIdentity(normalized)
             pinnedHostPub = identityPubB64u
+            pinnedHostFp = NatBeamCrypto.computeHostFingerprintB64u(identityPubB64u)
         } else {
             pinnedHostPub = hostPubB64u?.takeIf { it.isNotBlank() }
+            pinnedHostFp = hostFpB64u?.takeIf { it.isNotBlank() }
+                ?: pinnedHostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
         }
 
         val gen = roomGeneration.incrementAndGet()
@@ -832,7 +868,7 @@ class NatBeamViewModel(
         peerId = NatBeamProtocol.generatePeerId()
         blockedReason = ""
         sessionClosed = false
-        hostSeq.set(0L)
+        if (!isHostRole) hostSeq.set(0L)
 
         _uiState.update {
             it.copy(
@@ -872,8 +908,8 @@ class NatBeamViewModel(
                 if (roomGeneration.get() != gen) return@launch
                 _uiState.update { it.copy(lanRaceActive = false) }
                 val hasDirectLanPeer = sessions.values.any { it.transport != TransportKind.WEBRTC }
-                if (!hasDirectLanPeer && !_uiState.value.hotspot.active && !sessionClosed) {
-                    runCatching { reconnectTrackers() }
+                if ((!hasDirectLanPeer || isHostRole) && !_uiState.value.hotspot.active && !sessionClosed) {
+                    runCatching { reconnectTrackers(forceReset = false) }
                 }
             }
         }
@@ -932,9 +968,16 @@ class NatBeamViewModel(
             return null
         }
         val parsed = NatBeamProtocol.parseInviteInput(rawInput)
-            ?: return "Enter a valid invite link or 8-character room code."
-        val keyToUse = parsed.key ?: roomKeyB64u
-        startRoom(parsed.room, keyToUse, asHost = false, hostPubB64u = parsed.hostPub)
+            ?: return "Enter a full NATBeam invite link containing #k=…."
+        val keyToUse = parsed.key?.takeIf { it.isNotBlank() }
+            ?: return "Room code alone has no encryption key. Paste the full invite link (#k=…) or scan the QR code."
+        startRoom(
+            parsed.room,
+            keyToUse,
+            asHost = false,
+            hostPubB64u = parsed.hostPub,
+            hostFpB64u = parsed.hostFp
+        )
         return null
     }
 
@@ -951,6 +994,15 @@ class NatBeamViewModel(
         }
         val parsed = NatBeamProtocol.parseInviteInput(trimmed)
         if (parsed != null) {
+            val keyToUse = parsed.key?.takeIf { it.isNotBlank() }
+            if (keyToUse == null) {
+                showNotice(
+                    "Missing encryption key",
+                    "This QR code only contains a room code without #k=. Scan the host's invite QR code instead.",
+                    isError = true
+                )
+                return
+            }
             val lanProbeHost = runCatching {
                 val uri = java.net.URI(trimmed)
                 val host = uri.host.orEmpty()
@@ -958,9 +1010,10 @@ class NatBeamViewModel(
             }.getOrNull()
             startRoom(
                 code = parsed.room,
-                keyB64u = parsed.key ?: roomKeyB64u,
+                keyB64u = keyToUse,
                 asHost = false,
                 hostPubB64u = parsed.hostPub,
+                hostFpB64u = parsed.hostFp,
                 onLanReady = lanProbeHost?.let { host ->
                     { lanTransport?.connect(host, NatBeamProtocol.LAN_TCP_PORT) }
                 }
@@ -976,6 +1029,7 @@ class NatBeamViewModel(
             keyB64u = hs.key,
             asHost = false,
             hostPubB64u = hs.hostPub,
+            hostFpB64u = hs.hostFp,
             onLanReady = {
                 if (hs.ssid.isNotBlank()) {
                     hotspotManager.connectGuestToHotspot(
@@ -991,7 +1045,6 @@ class NatBeamViewModel(
                                 "Connect to \${hs.ssid} in Wi-Fi settings, then tap Retry or rescan.",
                                 isError = true
                             )
-                            lanTransport?.connect(hs.hostIp, hs.tcpPort)
                         }
                     )
                 } else {
@@ -1011,7 +1064,18 @@ class NatBeamViewModel(
         val parsed = NatBeamProtocol.parseInviteInput(raw) ?: return
         val savedHost = savedStateHandle.get<String>("host_room_code")
         val asHost = savedHost != null && savedHost == parsed.room
-        startRoom(parsed.room, parsed.key ?: roomKeyB64u, asHost = asHost, hostPubB64u = parsed.hostPub)
+        val keyToUse = parsed.key?.takeIf { it.isNotBlank() }
+        if (keyToUse == null) {
+            if (!asHost) {
+                showNotice(
+                    "Missing encryption key",
+                    "This invite link is missing the #k= encryption key. Ask the host for the full link or QR.",
+                    isError = true
+                )
+            }
+            return
+        }
+        startRoom(parsed.room, keyToUse, asHost = asHost, hostPubB64u = parsed.hostPub, hostFpB64u = parsed.hostFp)
     }
 
     fun enqueueSharedUris(uris: List<Uri>) {
@@ -1046,7 +1110,7 @@ class NatBeamViewModel(
     // --- Trackers ---
 
     fun retryTrackers() {
-        reconnectTrackers()
+        reconnectTrackers(forceReset = true)
     }
 
     fun syncLiveTrackers(force: Boolean) {
@@ -1060,7 +1124,7 @@ class NatBeamViewModel(
                 feedUpdatedAt = System.currentTimeMillis()
                 settingsStore.saveCachedFeed(live, feedUpdatedAt)
                 _uiState.update { it.copy(feedUpdatedAt = feedUpdatedAt) }
-                reconnectTrackers()
+                reconnectTrackers(forceReset = false)
             }
         }
     }
@@ -1080,21 +1144,41 @@ class NatBeamViewModel(
         saveSettings(updated, reconnect = true)
     }
 
-    private fun reconnectTrackers() {
+    private fun reconnectTrackers(forceReset: Boolean = false) {
         if (sessionClosed) return
         lastTrackerReconnectMs = System.currentTimeMillis()
-        trackerSockets.values.forEach { runCatching { it.close(1000, "reset") } }
-        trackerSockets.clear()
-        trackerMap.clear()
 
         val custom = _uiState.value.settings.customTrackers
         val merged = NatBeamProtocol.mergeTrackers(custom, feedTrackers)
+        val mergedSet = merged.toSet()
+
+        // Close sockets no longer in merged list or when forceReset is requested.
+        trackerSockets.keys.toList().forEach { url ->
+            val st = trackerMap[url]?.status
+            val keepHealthy = !forceReset && url in mergedSet &&
+                (st == TrackerStatus.CONNECTED || st == TrackerStatus.CONNECTING)
+            if (!keepHealthy) {
+                trackerSockets.remove(url)?.let { runCatching { it.close(1000, "reset") } }
+                if (url !in mergedSet) trackerMap.remove(url)
+            }
+        }
+
         merged.forEach { url ->
-            trackerMap[url] = TrackerState(url = url, status = TrackerStatus.CONNECTING, isCustom = url in custom)
+            val existing = trackerMap[url]
+            val isHealthy = !forceReset && trackerSockets.containsKey(url) &&
+                (existing?.status == TrackerStatus.CONNECTED || existing?.status == TrackerStatus.CONNECTING)
+            if (!isHealthy) {
+                trackerMap[url] = TrackerState(url = url, status = TrackerStatus.CONNECTING, isCustom = url in custom)
+            }
         }
         publishTrackers()
 
         merged.forEach { url ->
+            val existing = trackerMap[url]
+            val isHealthy = !forceReset && trackerSockets.containsKey(url) &&
+                (existing?.status == TrackerStatus.CONNECTED || existing?.status == TrackerStatus.CONNECTING)
+            if (isHealthy) return@forEach
+
             val ws = trackerClient.connect(
                 url = url,
                 onOpen = { socket, rtt ->
@@ -1112,11 +1196,11 @@ class NatBeamViewModel(
                         "closed" -> TrackerStatus.CLOSED
                         else -> TrackerStatus.ERROR
                     }
-                    val existing = trackerMap[url]
+                    val prev = trackerMap[url]
                     trackerMap[url] = TrackerState(
                         url = url,
                         status = status,
-                        latencyMs = if (status == TrackerStatus.CONNECTED) existing?.latencyMs else null,
+                        latencyMs = if (status == TrackerStatus.CONNECTED) prev?.latencyMs else null,
                         isCustom = url in custom
                     )
                     publishTrackers()
@@ -1347,6 +1431,7 @@ class NatBeamViewModel(
                 val id = json.optString("id", "")
                 val offset = json.optLong("offset", 0L)
                 val send = activeSends[id] ?: return@DirectLanTransport
+                if (send.peerId != session.id) return@DirectLanTransport
                 send.resumeOffset = offset.coerceAtLeast(0L)
             },
             onDisconnected = { socket ->
@@ -1361,14 +1446,19 @@ class NatBeamViewModel(
             val connectIfNew: (String, Int) -> Unit = { host, port ->
                 if (blockedReason.isEmpty()) {
                     val alreadyConnected = sessions.values.any {
-                        it.transport == TransportKind.DIRECT_LAN && it.remoteIp == host && it.remotePort == port
+                        it.transport == TransportKind.DIRECT_LAN && it.remoteIp == host
                     }
                     if (!alreadyConnected) transport.connect(host, port)
                 }
             }
             lanDiscovery.advertise(tag, prefix, lanPort)
             lanDiscovery.discover(tag) { host, port -> connectIfNew(host, port) }
-            lanBeacon.start(tag, prefix, lanPort) { host, port, _ -> connectIfNew(host, port) }
+            lanBeacon.start(
+                tag = tag,
+                prefix = prefix,
+                port = lanPort,
+                shouldPause = { sessions.values.any { it.verified && it.approved } }
+            ) { host, port, _ -> connectIfNew(host, port) }
         }
     }
 
@@ -1557,6 +1647,9 @@ class NatBeamViewModel(
                 pc = pc,
                 dc = dc
             )
+            isHostRole = true
+            persistHostSeq()
+            _uiState.update { it.copy(isHost = true) }
             bindDataChannel(sessionId, dc)
             pendingDirectOfferPc = pc
 
@@ -1591,6 +1684,7 @@ class NatBeamViewModel(
         val sdp = decoded.sdp
         viewModelScope.launch {
             if (kind == "NB1") {
+                runCatching { tearDownTransports() }
                 isHostRole = false
                 if (!decoded.room.isNullOrBlank()) {
                     roomCode = decoded.room
@@ -1604,12 +1698,16 @@ class NatBeamViewModel(
                     }
                 }
                 pinnedHostPub = decoded.hostPub?.takeIf { it.isNotBlank() }
+                pinnedHostFp = pinnedHostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
                 sessionClosed = false
                 _uiState.update {
                     it.copy(
                         roomCode = roomCode,
                         isHost = false,
                         sessionClosed = false,
+                        peers = emptyList(),
+                        transfers = emptyList(),
+                        notes = emptyList(),
                         sasWords = "—",
                         directSignalStatus = "Creating answer…"
                     )
@@ -1723,6 +1821,7 @@ class NatBeamViewModel(
 
     private fun buildSignedHostMessage(kind: String, targetInstanceId: String): JSONObject {
         val seq = hostSeq.incrementAndGet()
+        persistHostSeq()
         val issuedAt = System.currentTimeMillis()
         val canonical = NatBeamProtocol.canonicalHostPayload(
             kind = kind,
@@ -1844,10 +1943,16 @@ class NatBeamViewModel(
                     return
                 }
 
-                // Pin check for guests seeing a host claim.
-                if (!isHostRole && session.remoteIsHost && pinnedHostPub != null && session.pub != pinnedHostPub) {
-                    closeSession(session.id)
-                    return
+                // Pin check for guests seeing a host claim (supports full &h= key or compact &hf= fingerprint).
+                if (!isHostRole && session.remoteIsHost) {
+                    if (pinnedHostPub != null && session.pub != pinnedHostPub) {
+                        closeSession(session.id)
+                        return
+                    }
+                    if (pinnedHostFp != null && NatBeamCrypto.computeHostFingerprintB64u(session.pub) != pinnedHostFp) {
+                        closeSession(session.id)
+                        return
+                    }
                 }
 
                 // Deduplicate peer sessions strictly by verified instanceId.
@@ -1865,6 +1970,7 @@ class NatBeamViewModel(
                     if (!selfWins) {
                         isHostRole = false
                         pinnedHostPub = session.pub
+                        pinnedHostFp = NatBeamCrypto.computeHostFingerprintB64u(session.pub)
                         _uiState.update { it.copy(isHost = false) }
                     }
                 }
@@ -1889,12 +1995,14 @@ class NatBeamViewModel(
                 if (msgRoom != roomCode || targetId != instanceId) return
                 if (session.pub.isNotEmpty() && hostPub != session.pub) return
                 if (pinnedHostPub != null && hostPub != pinnedHostPub) return
+                if (pinnedHostFp != null && NatBeamCrypto.computeHostFingerprintB64u(hostPub) != pinnedHostFp) return
 
                 val payloadBytes = NatBeamProtocol.canonicalHostPayload(kind, msgRoom, hostPub, targetId, seq, issuedAt)
                 if (!NatBeamCrypto.verifyP256B64u(hostPub, payloadBytes, sig)) return
 
                 session.lastHostSeq = seq
                 pinnedHostPub = hostPub
+                pinnedHostFp = NatBeamCrypto.computeHostFingerprintB64u(hostPub)
                 when (kind) {
                     "host:approved" -> {
                         isHostRole = false
@@ -1938,18 +2046,22 @@ class NatBeamViewModel(
                 }
             }
             "file:offer" -> handleFileOffer(session, json)
-            "file:done" -> handleFileDone(json)
-            "file:verified" -> handleFileVerified(json)
-            "file:cancel" -> handleFileCancel(json)
+            "file:done" -> handleFileDone(session, json)
+            "file:verified" -> handleFileVerified(session, json)
+            "file:cancel" -> handleFileCancel(session, json)
             "file:pause" -> {
                 val id = json.optString("id", "")
-                activeSends[id]?.paused?.set(true)
-                updateTransferRow(id) { it.copy(status = TransferStatus.PAUSED, detail = "Paused by peer") }
+                val send = activeSends[id]
+                if (send != null && send.peerId == session.id) {
+                    send.paused.set(true)
+                    updateTransferRow(id) { it.copy(status = TransferStatus.PAUSED, detail = "Paused by peer") }
+                }
             }
             "file:resume" -> {
                 val id = json.optString("id", "")
                 val offset = json.optLong("offset", -1L)
                 activeSends[id]?.let { send ->
+                    if (send.peerId != session.id) return@let
                     if (offset >= 0L) send.resumeOffset = offset
                     send.paused.set(false)
                     updateTransferRow(id) { it.copy(status = TransferStatus.ACTIVE, detail = "Resuming…") }
@@ -2033,8 +2145,8 @@ class NatBeamViewModel(
         blockedReason = ""
         sessionClosed = false
         _uiState.update { it.copy(blockedReason = "", sessionClosed = false) }
-        reconnectTrackers()
-        startLanLayer()
+        reconnectTrackers(forceReset = true)
+        viewModelScope.launch(Dispatchers.IO) { startLanLayer() }
     }
 
     private fun refreshPeerStats(session: PeerSession) {
@@ -2079,7 +2191,8 @@ class NatBeamViewModel(
                 remoteIsHost = s.remoteIsHost,
                 pub = s.pub,
                 sasWords = s.sasWords,
-                lastSeenAt = s.lastSeenAt
+                lastSeenAt = s.lastSeenAt,
+                isIpOnlyPaired = s.isIpOnlyPaired
             )
         }
         val primarySas = list.firstOrNull { it.sasWords.isNotBlank() }?.sasWords ?: "—"
@@ -2115,8 +2228,9 @@ class NatBeamViewModel(
     fun sendFiles(uris: List<Uri>) {
         val targets = sessions.values.filter { it.verified && it.approved }
         if (targets.isEmpty() || blockedReason.isNotEmpty()) return
-        val peer = targets.first()
-        uris.forEach { uri -> launchFileSend(peer, uri) }
+        targets.forEach { peer ->
+            uris.forEach { uri -> launchFileSend(peer, uri) }
+        }
     }
 
     private fun launchFileSend(peer: PeerSession, uri: Uri) {
@@ -2358,6 +2472,7 @@ class NatBeamViewModel(
         val rawTotal = json.optLong("totalChunks", 0L).coerceAtLeast(0L)
         val chunkSize = NatBeamProtocol.inferChunkSize(json.optInt("chunkSize", 0), size, rawTotal)
         val totalChunks = if (rawTotal > 0L) rawTotal else NatBeamProtocol.computeTotalChunks(size, chunkSize)
+        if (!NatBeamProtocol.validateFileOffer(size, chunkSize, totalChunks)) return
         val sha256 = json.optString("sha256", "")
         val isLan = session.transport == TransportKind.DIRECT_LAN
 
@@ -2482,9 +2597,10 @@ class NatBeamViewModel(
         }
     }
 
-    private fun handleFileDone(json: JSONObject) {
+    private fun handleFileDone(session: PeerSession, json: JSONObject) {
         val id = json.optString("id", "").ifBlank { return }
         val recv = activeReceives[id] ?: return
+        if (recv.peerId != session.id) return
         synchronized(recv) {
             recv.expectedSha256 = json.optString("sha256", recv.expectedSha256)
             recv.doneReceived = true
@@ -2561,8 +2677,10 @@ class NatBeamViewModel(
         }
     }
 
-    private fun handleFileVerified(json: JSONObject) {
+    private fun handleFileVerified(session: PeerSession, json: JSONObject) {
         val id = json.optString("id", "")
+        val row = _uiState.value.transfers.firstOrNull { it.id == id } ?: return
+        if (row.peerId != session.id) return
         val ok = json.optBoolean("verified", false)
         val mode = json.optString("mode", "sha256")
         updateTransferRow(id) {
@@ -2586,8 +2704,13 @@ class NatBeamViewModel(
         }
     }
 
-    private fun handleFileCancel(json: JSONObject) {
+    private fun handleFileCancel(session: PeerSession, json: JSONObject) {
         val id = json.optString("id", "")
+        val send = activeSends[id]
+        val recv = activeReceives[id]
+        if (send != null && send.peerId != session.id) return
+        if (recv != null && recv.peerId != session.id) return
+        if (send == null && recv == null) return
         activeSends.remove(id)?.cancelled?.set(true)
         activeReceives.remove(id)?.let { tempStorage.deleteTempFile(it.id) }
         earlyChunks.remove(id)
@@ -4197,11 +4320,21 @@ private fun PeersCard(
                                     Text("Pending", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = NatBeamColors.WarnAmber)
                                 }
                                 Spacer(Modifier.height(4.dp))
+                                if (peer.isIpOnlyPaired) {
+                                    Text(
+                                        "IP-only pairing · compare these 4 words on both screens before accepting:",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = NatBeamColors.WarnAmber
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                }
                                 Text(
-                                    "Verify: \${peer.sasWords.ifBlank { "—" }} · approve to enable files and clipboard.",
-                                    fontSize = 12.sp,
+                                    "Verify: \${peer.sasWords.ifBlank { "—" }}\${if (peer.isIpOnlyPaired) "" else " · approve to enable files and clipboard."}",
+                                    fontSize = if (peer.isIpOnlyPaired) 13.sp else 12.sp,
+                                    fontWeight = if (peer.isIpOnlyPaired) FontWeight.Bold else FontWeight.Normal,
                                     fontFamily = FontFamily.Monospace,
-                                    color = NatBeamColors.InkSecondary
+                                    color = if (peer.isIpOnlyPaired) NatBeamColors.InkDark else NatBeamColors.InkSecondary
                                 )
                                 Spacer(Modifier.height(12.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

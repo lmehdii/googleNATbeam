@@ -38,16 +38,21 @@ export function loadSettings(): AppSettings {
       credential: '',
     },
     autoAccept: false,
-    autoSaveFiles: true,
+    downloadMode: 'auto',
   };
 
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return defaults;
-    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const parsed = JSON.parse(raw) as Partial<AppSettings> & { autoSaveFiles?: boolean };
     const customTrackers = Array.isArray(parsed.customTrackers)
       ? parsed.customTrackers.map((u) => canonicalizeWssUrl(String(u))).filter((u): u is string => Boolean(u))
       : [];
+    const downloadMode = parsed.downloadMode === 'ask' || parsed.downloadMode === 'auto'
+      ? parsed.downloadMode
+      : parsed.autoSaveFiles === false
+        ? 'ask'
+        : 'auto';
     return {
       webBaseUrl: normalizeWebBaseUrl(parsed.webBaseUrl ?? DEFAULT_WEB_BASE_URL),
       deviceName:
@@ -62,7 +67,7 @@ export function loadSettings(): AppSettings {
         credential: typeof parsed.turn?.credential === 'string' ? parsed.turn.credential : '',
       },
       autoAccept: Boolean(parsed.autoAccept),
-      autoSaveFiles: parsed.autoSaveFiles !== false,
+      downloadMode,
     };
   } catch {
     return defaults;
@@ -83,7 +88,7 @@ export function saveSettings(settings: AppSettings): AppSettings {
       credential: settings.turn.credential,
     },
     autoAccept: Boolean(settings.autoAccept),
-    autoSaveFiles: settings.autoSaveFiles !== false,
+    downloadMode: settings.downloadMode === 'ask' ? 'ask' : 'auto',
   };
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(sanitized));

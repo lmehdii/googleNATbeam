@@ -193,10 +193,31 @@
   function canonicalPairAckPayload(room, hostPub, hostEcdhPub, clientIdPub, clientEcdhPub, issuedAt) {
     return TE.encode("natbeam-pair-v2|" + normRoom(room) + "|" + hostPub + "|" + hostEcdhPub + "|" + clientIdPub + "|" + clientEcdhPub + "|" + issuedAt);
   }
+  function computeHostFp(pubOrFp) {
+    const trimmed = String(pubOrFp || "").trim();
+    if (!trimmed) return "";
+    try {
+      const raw = b64uDec(trimmed);
+      if (raw.length === 16) return b64uEnc(raw);
+      return b64uEnc(N.sha256(raw).subarray(0, 16));
+    } catch (e) { return ""; }
+  }
+  function validateFileOffer(size, chunkSize, total) {
+    if (!Number.isFinite(size) || size < 0) return false;
+    if (!Number.isInteger(chunkSize) || chunkSize < 1 || chunkSize > 1048576) return false;
+    if (!Number.isInteger(total) || total < 0 || total > 262144) return false;
+    const expected = size === 0 ? 0 : Math.ceil(size / chunkSize);
+    return total === expected;
+  }
   function computePairwiseSas(room, pubA, pubB) {
     const arr = [pubA, pubB].sort();
     const d = N.sha256(TE.encode("NATBeam-SAS-v2|" + normRoom(room) + "|" + arr[0] + "|" + arr[1]));
-    return [SAS_WORDS[d[0] % SAS_WORDS.length], SAS_WORDS[d[1] % SAS_WORDS.length], SAS_WORDS[d[2] % SAS_WORDS.length]];
+    return [
+      SAS_WORDS[d[0] % SAS_WORDS.length],
+      SAS_WORDS[d[1] % SAS_WORDS.length],
+      SAS_WORDS[d[2] % SAS_WORDS.length],
+      SAS_WORDS[d[3] % SAS_WORDS.length]
+    ];
   }
   function packChunk(id, idx, iv, ct) {
     const idb = TE.encode(id);
@@ -237,6 +258,8 @@
   let room = sp.get("room") ? normRoom(sp.get("room")) : "";
   const urlKeyRaw = hp.get("k") || "";
   let pinnedHostPub = hp.get("h") || "";
+  let pinnedHostFp = hp.get("hf") || (pinnedHostPub ? computeHostFp(pinnedHostPub) : "");
+  const BLOB_GRACE_MS = 10 * 60 * 1000;
   let keyBytes = null;
   const isIpOnlyMode = !(room && urlKeyRaw);
   const idPriv = N.p256.utils.randomSecretKey();
@@ -253,8 +276,11 @@
   let lastHostSeq = 0;
   let heartbeatTimer = null;
   const incoming = new Map();
+  const activeSends = new Set();
+  const cancelledSends = new Set();
   const transfers = new Map();
   const blobs = new Map();
+  const blobTimers = new Map();
   const notes = [];
 
   const elConn = document.getElementById("connState");
@@ -310,10 +336,30 @@
       elNoteList.appendChild(d);
     });
   }
+  function releaseBlob(id, status, detail) {
+    const timer = blobTimers.get(id);
+    if (timer) { clearTimeout(timer); blobTimers.delete(id); }
+    const u = blobs.get(id);
+    if (u) { URL.revokeObjectURL(u); blobs.delete(id); }
+    const t = transfers.get(id);
+    if (t) {
+      t.status = status;
+      t.detail = detail;
+    }
+    renderTransfers();
+  }
+  function scheduleBlobAutoRelease(id) {
+    const prev = blobTimers.get(id);
+    if (prev) clearTimeout(prev);
+    blobTimers.set(id, setTimeout(() => {
+      const t = transfers.get(id);
+      if (t) releaseBlob(id, "freed", fmtBytes(t.size) + " · Saved · memory released");
+    }, BLOB_GRACE_MS));
+  }
   function renderTransfers() {
     const arr = Array.from(transfers.values()).sort((a,b) => b.ts - a.ts);
     elTxCount.textContent = String(arr.length);
-    const hasFin = arr.some((t) => t.status === "ok" || t.status === "bad" || t.status === "saved" || t.status === "freed");
+    const hasFin = arr.some((t) => t.status !== "active");
     elClearFin.classList.toggle("hidden", !hasFin);
     if (!arr.length) {
       elTxList.innerHTML = '<div class="meta">Sent and received files appear here.</div>';
@@ -331,37 +377,43 @@
       const actions = document.createElement("div");
       actions.style.display = "flex"; actions.style.gap = "6px";
       const url = blobs.get(t.id);
-      if (url) {
+      if (t.status === "active" && (activeSends.has(t.id) || incoming.has(t.id))) {
+        const c = document.createElement("button");
+        c.className = "btn danger"; c.style.padding = "5px 9px"; c.style.fontSize = "11px";
+        c.textContent = "Cancel";
+        c.onclick = () => {
+          cancelledSends.add(t.id);
+          activeSends.delete(t.id);
+          incoming.delete(t.id);
+          sendEncrypted({ kind: "file:cancel", id: t.id });
+          t.status = "cancelled"; t.detail = fmtBytes(t.size) + " · Cancelled";
+          renderTransfers();
+        };
+        actions.appendChild(c);
+      } else if (url) {
         const a = document.createElement("button");
         a.className = "btn primary"; a.style.padding = "5px 9px"; a.style.fontSize = "11px";
-        a.textContent = t.status === "saved" ? "Save Again" : "Save & Clear";
+        a.textContent = t.status === "saved" ? "Save again" : "Save";
         a.onclick = () => {
           const link = document.createElement("a");
           link.href = url; link.download = t.name; document.body.appendChild(link); link.click(); link.remove();
-          if (t.status !== "saved") {
-            setTimeout(() => {
-              URL.revokeObjectURL(url); blobs.delete(t.id);
-              t.status = "saved"; t.detail = fmtBytes(t.size) + " · Saved & cleared from memory";
-              renderTransfers();
-            }, 600);
-          }
+          t.status = "saved";
+          t.detail = fmtBytes(t.size) + " · Downloaded · auto-clears in 10 min";
+          scheduleBlobAutoRelease(t.id);
+          renderTransfers();
         };
         actions.appendChild(a);
         const f = document.createElement("button");
         f.className = "btn"; f.style.padding = "5px 9px"; f.style.fontSize = "11px";
-        f.textContent = "Free Memory";
-        f.onclick = () => {
-          URL.revokeObjectURL(url); blobs.delete(t.id);
-          t.status = "freed"; t.detail = fmtBytes(t.size) + " · Memory freed";
-          renderTransfers();
-        };
+        f.textContent = "Free RAM";
+        f.onclick = () => releaseBlob(t.id, "freed", fmtBytes(t.size) + " · Memory freed");
         actions.appendChild(f);
       }
       top.appendChild(actions);
       const det = document.createElement("div");
       det.className = "meta mono"; det.textContent = t.detail;
       const bar = document.createElement("div");
-      bar.className = "bar" + (t.status === "ok" || t.status === "saved" ? " ok" : t.status === "bad" ? " bad" : "");
+      bar.className = "bar" + (t.status === "ok" || t.status === "saved" ? " ok" : t.status === "bad" || t.status === "cancelled" ? " bad" : "");
       const fill = document.createElement("div");
       fill.style.width = Math.max(0, Math.min(100, t.pct)) + "%";
       bar.appendChild(fill);
@@ -396,7 +448,9 @@
     try { if (ws && ws.readyState === 1 && keyBytes) sendEncrypted({ kind: "bye", reason: "session_ended" }); } catch (e) {}
     try { if (ws) ws.close(); } catch (e) {}
     ws = null; keyBytes = null; setControlsEnabled(false);
+    blobTimers.forEach((tm) => clearTimeout(tm)); blobTimers.clear();
     blobs.forEach((u) => URL.revokeObjectURL(u)); blobs.clear();
+    activeSends.clear(); cancelledSends.clear();
     transfers.clear(); incoming.clear(); notes.length = 0;
     renderTransfers(); renderNotes();
     elActive.classList.add("hidden");
@@ -408,53 +462,81 @@
     const rec = incoming.get(id);
     if (!rec || rec.done) return;
     rec.done = true;
-    const merged = new Uint8Array(rec.size);
-    let off = 0;
+    const hasher = N.sha256.create();
+    let totalBytes = 0;
+    const parts = [];
     for (let i = 0; i < rec.chunks.length; i++) {
-      if (rec.chunks[i]) { merged.set(rec.chunks[i], off); off += rec.chunks[i].length; rec.chunks[i] = null; }
+      const part = rec.chunks[i];
+      if (part) {
+        hasher.update(part);
+        totalBytes += part.length;
+        parts.push(part);
+        rec.chunks[i] = null;
+      }
     }
     incoming.delete(id);
     const useSha = Boolean(rec.sha256);
-    const ok = useSha ? bytesToHex(N.sha256(merged)) === rec.sha256 : off === rec.size;
+    const ok = useSha ? bytesToHex(hasher.digest()) === rec.sha256 : totalBytes === rec.size;
     if (!ok) {
+      parts.length = 0;
       transfers.set(id, { id, name: rec.name, size: rec.size, pct: 100, status: "bad", detail: fmtBytes(rec.size) + " · Hash mismatch", ts: Date.now() });
       renderTransfers();
       sendEncrypted({ kind: "file:verified", id, verified: false, mode: useSha ? "sha256" : "gcm" });
       return;
     }
-    const url = URL.createObjectURL(new Blob([merged], { type: rec.mime }));
+    const url = URL.createObjectURL(new Blob(parts, { type: rec.mime }));
     blobs.set(id, url);
-    transfers.set(id, { id, name: rec.name, size: rec.size, pct: 100, status: "ok", detail: fmtBytes(rec.size) + " · Verified · tap Save & Clear", ts: Date.now() });
+    transfers.set(id, { id, name: rec.name, size: rec.size, pct: 100, status: "ok", detail: fmtBytes(rec.size) + " · Verified · tap Save", ts: Date.now() });
     renderTransfers();
     sendEncrypted({ kind: "file:verified", id, verified: true, mode: useSha ? "sha256" : "gcm" });
+  }
+
+  async function waitWsBuffer() {
+    while (ws && ws.readyState === 1 && ws.bufferedAmount > 2 * 1024 * 1024) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
   }
 
   async function sendFile(file) {
     if (!approved || !keyBytes || !ws || ws.readyState !== 1) return;
     const id = uuid();
     const name = safeName(file.name);
-    const buf = new Uint8Array(await file.arrayBuffer());
-    const sha = bytesToHex(N.sha256(buf));
-    const total = buf.length === 0 ? 0 : Math.ceil(buf.length / CHUNK_SIZE);
-    transfers.set(id, { id, name, size: buf.length, pct: 0, status: "active", detail: "0 B / " + fmtBytes(buf.length) + " · Encrypting…", ts: Date.now() });
+    const totalSize = file.size || 0;
+    const total = totalSize === 0 ? 0 : Math.ceil(totalSize / CHUNK_SIZE);
+    activeSends.add(id);
+    transfers.set(id, { id, name, size: totalSize, pct: 0, status: "active", detail: "0 B / " + fmtBytes(totalSize) + " · Streaming…", ts: Date.now() });
     renderTransfers();
-    sendEncrypted({ kind: "file:offer", id, name, size: buf.length, mime: file.type || "application/octet-stream", sha256: sha, totalChunks: total, chunkSize: CHUNK_SIZE, senderName: client.name });
-    for (let i = 0; i < total; i++) {
-      const start = i * CHUNK_SIZE;
-      const slice = buf.subarray(start, Math.min(buf.length, start + CHUNK_SIZE));
-      const iv = randBytes(12);
-      const ct = N.gcm(keyBytes, iv, chunkAad(id, i)).encrypt(slice);
-      ws.send(packChunk(id, i, iv, ct));
-      const sent = Math.min(buf.length, start + CHUNK_SIZE);
-      if (i + 1 === total || i % 4 === 0) {
-        transfers.set(id, { id, name, size: buf.length, pct: Math.round((sent / buf.length) * 100), status: "active", detail: fmtBytes(sent) + " / " + fmtBytes(buf.length), ts: Date.now() });
-        renderTransfers();
-        await new Promise((r) => setTimeout(r, 0));
+    sendEncrypted({ kind: "file:offer", id, name, size: totalSize, mime: file.type || "application/octet-stream", sha256: "", totalChunks: total, chunkSize: CHUNK_SIZE, senderName: client.name });
+    const hasher = N.sha256.create();
+    try {
+      for (let i = 0; i < total; i++) {
+        if (cancelledSends.has(id) || !ws || ws.readyState !== 1 || !keyBytes) break;
+        await waitWsBuffer();
+        const start = i * CHUNK_SIZE;
+        const end = Math.min(totalSize, start + CHUNK_SIZE);
+        const slice = new Uint8Array(await file.slice(start, end).arrayBuffer());
+        hasher.update(slice);
+        const iv = randBytes(12);
+        const ct = N.gcm(keyBytes, iv, chunkAad(id, i)).encrypt(slice);
+        ws.send(packChunk(id, i, iv, ct));
+        if (i + 1 === total || i % 4 === 0) {
+          transfers.set(id, { id, name, size: totalSize, pct: totalSize ? Math.round((end / totalSize) * 100) : 100, status: "active", detail: fmtBytes(end) + " / " + fmtBytes(totalSize), ts: Date.now() });
+          renderTransfers();
+          await new Promise((r) => setTimeout(r, 0));
+        }
       }
+      if (cancelledSends.has(id)) {
+        cancelledSends.delete(id);
+        activeSends.delete(id);
+        return;
+      }
+      const sha = bytesToHex(hasher.digest());
+      sendEncrypted({ kind: "file:done", id, sha256: sha });
+      transfers.set(id, { id, name, size: totalSize, pct: 100, status: "active", detail: fmtBytes(totalSize) + " · Verifying…", ts: Date.now() });
+      renderTransfers();
+    } finally {
+      activeSends.delete(id);
     }
-    sendEncrypted({ kind: "file:done", id, sha256: sha });
-    transfers.set(id, { id, name, size: buf.length, pct: 100, status: "active", detail: fmtBytes(buf.length) + " · Verifying…", ts: Date.now() });
-    renderTransfers();
   }
 
   function handleEncryptedMsg(msg) {
@@ -472,6 +554,7 @@
       if (normRoom(msg.room) !== room || msg.targetInstanceId !== myInstanceId) return;
       if (msg.seq <= lastHostSeq) return;
       if (pinnedHostPub && msg.hostPub !== pinnedHostPub) return;
+      if (pinnedHostFp && computeHostFp(msg.hostPub) !== pinnedHostFp) return;
       const payload = canonicalHostPayload(msg.kind, msg.room, msg.hostPub, msg.targetInstanceId, msg.seq, msg.issuedAt);
       let ok = false;
       try { ok = N.p256.verify(b64uDec(msg.sig), payload, b64uDec(msg.hostPub), { prehash: true, lowS: false }); } catch (e) { ok = false; }
@@ -481,6 +564,7 @@
       }
       lastHostSeq = msg.seq;
       if (!pinnedHostPub) pinnedHostPub = msg.hostPub;
+      if (!pinnedHostFp) pinnedHostFp = computeHostFp(msg.hostPub);
       showSas();
       if (msg.kind === "host:approved") {
         setControlsEnabled(true);
@@ -499,14 +583,23 @@
       notes.unshift({ sender: msg.senderName || "Host", text: String(msg.text || "") });
       renderNotes();
     } else if (msg.kind === "file:offer") {
+      const size = Number(msg.size || 0);
+      const chunkSize = Number(msg.chunkSize || CHUNK_SIZE);
       const total = Number(msg.totalChunks || 0);
-      incoming.set(msg.id, { name: safeName(msg.name), size: Number(msg.size || 0), mime: msg.mime || "application/octet-stream", sha256: String(msg.sha256 || ""), total, chunks: new Array(total).fill(null), got: 0, bytes: 0, done: false });
-      transfers.set(msg.id, { id: msg.id, name: safeName(msg.name), size: Number(msg.size || 0), pct: 0, status: "active", detail: "0 B / " + fmtBytes(Number(msg.size || 0)), ts: Date.now() });
+      if (!validateFileOffer(size, chunkSize, total)) return;
+      incoming.set(msg.id, { name: safeName(msg.name), size, mime: msg.mime || "application/octet-stream", sha256: String(msg.sha256 || ""), total, chunks: new Array(total).fill(null), got: 0, bytes: 0, done: false });
+      transfers.set(msg.id, { id: msg.id, name: safeName(msg.name), size, pct: 0, status: "active", detail: "0 B / " + fmtBytes(size), ts: Date.now() });
       renderTransfers();
       if (total === 0 && msg.sha256) finalizeFile(msg.id);
     } else if (msg.kind === "file:done") {
       const rec = incoming.get(msg.id);
       if (rec) { rec.sha256 = String(msg.sha256 || rec.sha256); if (rec.got >= rec.total) finalizeFile(msg.id); }
+    } else if (msg.kind === "file:cancel") {
+      cancelledSends.add(msg.id);
+      activeSends.delete(msg.id);
+      incoming.delete(msg.id);
+      const t = transfers.get(msg.id);
+      if (t) { t.status = "cancelled"; t.detail = fmtBytes(t.size) + " · Cancelled by peer"; renderTransfers(); }
     } else if (msg.kind === "file:verified") {
       const t = transfers.get(msg.id);
       if (t) { t.pct = 100; t.status = msg.verified ? "ok" : "bad"; t.detail = fmtBytes(t.size) + (msg.verified ? " · Verified" : " · Hash mismatch"); renderTransfers(); }
@@ -557,6 +650,7 @@
               }
               room = normRoom(p.room);
               pinnedHostPub = p.hostPub;
+              pinnedHostFp = computeHostFp(p.hostPub);
               elRoom.textContent = room;
               const sharedX = N.p256.getSharedSecret(ecdhPriv, b64uDec(p.ecdhPub), false).slice(1, 33);
               const sortedEcdh = [p.ecdhPub, ecdhPubB64u].sort();
@@ -617,6 +711,7 @@
   elClearFin.onclick = () => {
     Array.from(transfers.entries()).forEach(([id, t]) => {
       if (t.status !== "active") {
+        const tm = blobTimers.get(id); if (tm) { clearTimeout(tm); blobTimers.delete(id); }
         const u = blobs.get(id); if (u) { URL.revokeObjectURL(u); blobs.delete(id); }
         transfers.delete(id);
       }

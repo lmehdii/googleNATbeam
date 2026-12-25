@@ -199,7 +199,7 @@ class WebRtcTransportManager(context: Context) {
     suspend fun createAnswerAndWaitIce(
         pc: PeerConnection,
         remoteOfferSdp: String,
-        timeoutMs: Long = 1500L
+        timeoutMs: Long = 2500L
     ): String? {
         val remoteDone = CompletableDeferred<Boolean>()
         val offerDesc = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
@@ -279,6 +279,11 @@ class WebRtcTransportManager(context: Context) {
     fun closePeerConnection(pc: PeerConnection) {
         iceListeners.remove(pc)
         runCatching { pc.close() }
+        runCatching { pc.dispose() }
+    }
+
+    fun restartIce(pc: PeerConnection) {
+        runCatching { pc.restartIce() }
     }
 
     fun dispose() {

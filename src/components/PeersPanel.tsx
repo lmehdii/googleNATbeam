@@ -47,9 +47,11 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
         <ul className="divide-y divide-line">
           {verifiedPeers.map((peer) => {
             const sasLabel =
-              peer.sasWords && peer.sasWords.length >= 3
-                ? `${peer.sasWords[0]}-${peer.sasWords[1]}-${peer.sasWords[2]}`
-                : null;
+              peer.sasWords && peer.sasWords.length >= 4
+                ? `${peer.sasWords[0]}-${peer.sasWords[1]}-${peer.sasWords[2]}-${peer.sasWords[3]}`
+                : peer.sasWords && peer.sasWords.length >= 2
+                  ? peer.sasWords.join('-')
+                  : null;
 
             if (peer.admission === 'pending') {
               if (isHost) {

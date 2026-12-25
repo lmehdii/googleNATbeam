@@ -1,16 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import { Trash2, X } from 'lucide-react';
+import { Activity, Trash2, X } from 'lucide-react';
 import {
   DEFAULT_WEB_BASE_URL,
   canonicalizeWssUrl,
   isTurnUrlValid,
   normalizeWebBaseUrl,
 } from '../core/protocol';
-import type { AppSettings } from '../core/types';
+import type { DownloadMode } from '../core/downloads';
+import type { AppSettings, NatCheckResult } from '../core/types';
 
 interface SettingsSheetProps {
   open: boolean;
   settings: AppSettings;
+  natCheck: NatCheckResult;
+  onRunNatCheck: () => void;
   onSave: (next: AppSettings, reconnect: boolean) => void;
   onClearCache: () => void;
   onClose: () => void;
@@ -19,6 +22,8 @@ interface SettingsSheetProps {
 export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   open,
   settings,
+  natCheck,
+  onRunNatCheck,
   onSave,
   onClearCache,
   onClose,
@@ -33,7 +38,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
   const [turnUser, setTurnUser] = useState(settings.turn.username);
   const [turnPass, setTurnPass] = useState(settings.turn.credential);
   const [autoAccept, setAutoAccept] = useState(settings.autoAccept);
-  const [autoSaveFiles, setAutoSaveFiles] = useState(settings.autoSaveFiles);
+  const [downloadMode, setDownloadMode] = useState<DownloadMode>(settings.downloadMode);
   const [error, setError] = useState('');
   const [cacheCleared, setCacheCleared] = useState(false);
 
@@ -47,7 +52,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
     setTurnUser(settings.turn.username);
     setTurnPass(settings.turn.credential);
     setAutoAccept(settings.autoAccept);
-    setAutoSaveFiles(settings.autoSaveFiles);
+    setDownloadMode(settings.downloadMode);
     setError('');
     setCacheCleared(false);
   }, [open, settings]);
@@ -88,7 +93,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
         credential: turnPass,
       },
       autoAccept,
-      autoSaveFiles,
+      downloadMode,
     };
 
     const reconnect =
@@ -110,8 +115,11 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-[2px]"
     >
-      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-line bg-surface p-6 shadow-xl">
-        <div className="flex items-start justify-between gap-3">
+      <form
+        onSubmit={handleSubmit}
+        className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-xl"
+      >
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-6 py-4">
           <div>
             <h2 id="settings-title" className="text-base font-semibold text-ink">
               Settings
@@ -130,7 +138,7 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="mt-5 space-y-5">
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
           <div>
             <label htmlFor="set-web-base" className="mb-1.5 block text-xs font-semibold text-ink">
               Web App Base URL (for invite links & QR)
@@ -246,59 +254,127 @@ export const SettingsSheet: React.FC<SettingsSheetProps> = ({
             />
           </label>
 
-          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-canvas p-4">
-            <div>
-              <span className="block text-xs font-semibold text-ink">Auto-save received files</span>
-              <span className="block text-xs text-ink-tertiary">
-                Automatically start browser download after verification. Use Free Memory to release RAM afterwards.
-              </span>
+          <div role="radiogroup" aria-labelledby="download-mode-label" className="rounded-xl border border-line bg-canvas p-4">
+            <p id="download-mode-label" className="text-xs font-semibold text-ink">
+              Received File Downloads
+            </p>
+            <div className="mt-2.5 space-y-2.5">
+              <label className="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="download-mode"
+                  checked={downloadMode === 'auto'}
+                  onChange={() => setDownloadMode('auto')}
+                  className="mt-0.5 h-4 w-4 accent-brand cursor-pointer"
+                />
+                <span>
+                  <span className="block text-xs font-semibold text-ink">Auto-download & release RAM</span>
+                  <span className="block text-xs text-ink-tertiary">
+                    Starts download immediately after SHA-256 verification and frees memory automatically after 10 minutes.
+                  </span>
+                </span>
+              </label>
+              <label className="flex cursor-pointer items-start gap-2.5">
+                <input
+                  type="radio"
+                  name="download-mode"
+                  checked={downloadMode === 'ask'}
+                  onChange={() => setDownloadMode('ask')}
+                  className="mt-0.5 h-4 w-4 accent-brand cursor-pointer"
+                />
+                <span>
+                  <span className="block text-xs font-semibold text-ink">Ask before saving</span>
+                  <span className="block text-xs text-ink-tertiary">
+                    Verifies first and waits for you to click Save or Discard.
+                  </span>
+                </span>
+              </label>
             </div>
-            <input
-              type="checkbox"
-              checked={autoSaveFiles}
-              onChange={(e) => setAutoSaveFiles(e.target.checked)}
-              className="h-4 w-4 accent-brand cursor-pointer"
-            />
-          </label>
+          </div>
+
+          <div className="rounded-xl border border-line bg-canvas p-4">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold text-ink">Network & NAT Check</p>
+                <p className="mt-0.5 text-xs text-ink-tertiary">
+                  Test whether your current network supports direct STUN P2P.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={natCheck.status === 'running'}
+                onClick={onRunNatCheck}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-line bg-surface px-3 text-xs font-semibold text-ink hover:bg-surface-muted disabled:opacity-50 whitespace-nowrap cursor-pointer"
+              >
+                <Activity className="h-3.5 w-3.5 text-brand" aria-hidden="true" />
+                <span>{natCheck.status === 'running' ? 'Testing…' : 'Run Check'}</span>
+              </button>
+            </div>
+            {natCheck.status !== 'idle' && (
+              <div className="mt-3 border-t border-line pt-2.5 text-xs">
+                <p
+                  className={`font-semibold ${
+                    natCheck.status === 'ok'
+                      ? 'text-ok'
+                      : natCheck.status === 'warn'
+                        ? 'text-warn'
+                        : natCheck.status === 'error'
+                          ? 'text-bad'
+                          : 'text-ink-secondary'
+                  }`}
+                >
+                  {natCheck.natType}
+                </p>
+                <p className="mt-0.5 text-ink-secondary">{natCheck.detail}</p>
+                {(natCheck.localIps.length > 0 || natCheck.publicIp) && (
+                  <p className="mt-1 font-mono text-[11px] text-ink-tertiary">
+                    {natCheck.publicIp ? `Public: ${natCheck.publicIp}` : ''}
+                    {natCheck.publicIp && natCheck.localIps.length > 0 ? ' · ' : ''}
+                    {natCheck.localIps.length > 0 ? `Local: ${natCheck.localIps.join(', ')}` : ''}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
 
           {error && (
             <p role="alert" className="text-xs font-medium text-bad">
               {error}
             </p>
           )}
+        </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-6 py-4">
+          <button
+            type="button"
+            onClick={() => {
+              onClearCache();
+              setCacheCleared(true);
+              setTimeout(() => setCacheCleared(false), 1800);
+            }}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-line bg-surface px-3.5 text-xs font-semibold text-ink-secondary hover:border-bad/30 hover:bg-bad-soft hover:text-bad cursor-pointer"
+          >
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{cacheCleared ? 'Cache cleared' : 'Clear cache'}</span>
+          </button>
+
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => {
-                onClearCache();
-                setCacheCleared(true);
-                setTimeout(() => setCacheCleared(false), 1800);
-              }}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-line bg-surface px-3.5 text-xs font-semibold text-ink-secondary hover:border-bad/30 hover:bg-bad-soft hover:text-bad cursor-pointer"
+              onClick={onClose}
+              className="min-h-[40px] rounded-xl border border-line bg-surface px-4 text-xs font-semibold text-ink hover:bg-surface-muted cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{cacheCleared ? 'Cache cleared' : 'Clear cache'}</span>
+              Cancel
             </button>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onClose}
-                className="min-h-[40px] rounded-xl border border-line bg-surface px-4 text-xs font-semibold text-ink hover:bg-surface-muted cursor-pointer"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="min-h-[40px] rounded-xl bg-brand px-5 text-xs font-semibold text-white hover:bg-brand-hover cursor-pointer"
-              >
-                Save Settings
-              </button>
-            </div>
+            <button
+              type="submit"
+              className="min-h-[40px] rounded-xl bg-brand px-5 text-xs font-semibold text-white hover:bg-brand-hover cursor-pointer"
+            >
+              Save Settings
+            </button>
           </div>
-        </form>
-      </div>
+        </div>
+      </form>
     </div>
   );
 };

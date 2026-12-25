@@ -1,16 +1,18 @@
 import React, { useRef, useState } from 'react';
-import { ArrowUp, Download, Trash2, X } from 'lucide-react';
+import { ArrowUp, Download, HardDriveDownload, Trash2, X } from 'lucide-react';
 import type { TransferItem } from '../core/types';
 
 interface TransferZoneProps {
   canSend: boolean;
   isHost: boolean;
   hasPendingGuest: boolean;
+  supportsDiskStream: boolean;
   transfers: TransferItem[];
   onSendFiles: (files: FileList | File[]) => void;
   onCancelTransfer: (id: string) => void;
-  onSaveAndClearTransfer: (id: string) => void;
-  onDiscardTransfer: (id: string) => void;
+  onSaveTransfer: (id: string) => void;
+  onFreeRamTransfer: (id: string) => void;
+  onStreamToDisk: (id: string) => void;
   onClearFinished: () => void;
 }
 
@@ -41,11 +43,13 @@ export const TransferZone: React.FC<TransferZoneProps> = ({
   canSend,
   isHost,
   hasPendingGuest,
+  supportsDiskStream,
   transfers,
   onSendFiles,
   onCancelTransfer,
-  onSaveAndClearTransfer,
-  onDiscardTransfer,
+  onSaveTransfer,
+  onFreeRamTransfer,
+  onStreamToDisk,
   onClearFinished,
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -155,35 +159,59 @@ export const TransferZone: React.FC<TransferZoneProps> = ({
                     {item.name}
                   </span>
                   <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                    {item.canSave && item.blobUrl && item.status !== 'saved' && (
+                    {item.direction === 'receive' &&
+                      (item.status === 'starting' || item.status === 'active') &&
+                      supportsDiskStream &&
+                      !item.detail.includes('· disk') && (
+                        <button
+                          type="button"
+                          onClick={() => onStreamToDisk(item.id)}
+                          className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-brand hover:bg-brand-soft whitespace-nowrap cursor-pointer"
+                        >
+                          <HardDriveDownload className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Save to disk</span>
+                        </button>
+                      )}
+                    {item.canSave && item.blobUrl && (
                       <button
                         type="button"
-                        onClick={() => onSaveAndClearTransfer(item.id)}
-                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-brand px-2.5 text-xs font-semibold text-white hover:bg-brand-hover whitespace-nowrap cursor-pointer"
+                        onClick={() => onSaveTransfer(item.id)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-brand px-3 text-xs font-semibold text-white hover:bg-brand-hover whitespace-nowrap cursor-pointer"
                       >
                         <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Save & Clear</span>
+                        <span>Save</span>
                       </button>
                     )}
-                    {item.canSave && item.blobUrl && item.status === 'saved' && (
-                      <a
-                        href={item.blobUrl}
-                        download={item.name}
-                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-semibold text-brand hover:bg-brand-soft whitespace-nowrap"
-                      >
-                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Save Again</span>
-                      </a>
-                    )}
-                    {item.canDiscard && (
+                    {item.canSaveAgain && item.blobUrl && (
                       <button
                         type="button"
-                        onClick={() => onDiscardTransfer(item.id)}
+                        onClick={() => onSaveTransfer(item.id)}
+                        className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-xs font-semibold text-brand hover:bg-brand-soft whitespace-nowrap cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Save again</span>
+                      </button>
+                    )}
+                    {item.canFreeRam && (
+                      <button
+                        type="button"
+                        onClick={() => onFreeRamTransfer(item.id)}
                         aria-label={`Free memory for ${item.name}`}
                         className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:border-bad/30 hover:bg-bad-soft hover:text-bad whitespace-nowrap cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Free Memory</span>
+                        <span>Free RAM</span>
+                      </button>
+                    )}
+                    {item.canDiscard && !item.canFreeRam && (
+                      <button
+                        type="button"
+                        onClick={() => onFreeRamTransfer(item.id)}
+                        aria-label={`Discard ${item.name}`}
+                        className="inline-flex min-h-[34px] items-center gap-1 rounded-lg border border-line bg-surface px-2.5 text-xs font-medium text-ink-secondary hover:border-bad/30 hover:bg-bad-soft hover:text-bad whitespace-nowrap cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Discard</span>
                       </button>
                     )}
                     {item.canCancel && (

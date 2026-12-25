@@ -93,4 +93,38 @@ class SecureSettingsStore(context: Context) {
     fun clearFeedCache() {
         prefs.edit().remove("feed_ts").remove("feed_urls").apply()
     }
+
+    data class PersistedHostIdentity(
+        val room: String,
+        val pubB64u: String,
+        val privPkcs8B64u: String,
+        val seq: Long
+    )
+
+    fun saveHostIdentity(room: String, pubB64u: String, privPkcs8B64u: String, seq: Long) {
+        prefs.edit()
+            .putString("host_id_room", room.trim().uppercase())
+            .putString("host_id_pub", pubB64u)
+            .putString("host_id_priv", privPkcs8B64u)
+            .putLong("host_id_seq", seq)
+            .apply()
+    }
+
+    fun loadHostIdentity(room: String): PersistedHostIdentity? {
+        val savedRoom = prefs.getString("host_id_room", "")?.trim()?.uppercase().orEmpty()
+        if (savedRoom.isEmpty() || savedRoom != room.trim().uppercase()) return null
+        val pub = prefs.getString("host_id_pub", "").orEmpty()
+        val priv = prefs.getString("host_id_priv", "").orEmpty()
+        if (pub.isEmpty() || priv.isEmpty()) return null
+        return PersistedHostIdentity(savedRoom, pub, priv, prefs.getLong("host_id_seq", 0L))
+    }
+
+    fun clearHostIdentity() {
+        prefs.edit()
+            .remove("host_id_room")
+            .remove("host_id_pub")
+            .remove("host_id_priv")
+            .remove("host_id_seq")
+            .apply()
+    }
 }

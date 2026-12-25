@@ -46,6 +46,14 @@ class DirectLanTransport(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val outputStreams = ConcurrentHashMap<Socket, DataOutputStream>()
+    private val sessionKeys = ConcurrentHashMap<Socket, ByteArray>()
+
+    fun setSessionKey(socket: Socket, key: ByteArray) {
+        sessionKeys[socket] = key
+    }
+
+    private fun frameAad(frameType: Byte): ByteArray =
+        "natbeam-lan-v2|${frameType.toInt()}".toByteArray(Charsets.UTF_8)
 
     fun startServer(preferredPort: Int = 0): Int {
         close()
@@ -99,7 +107,8 @@ class DirectLanTransport(
         if (socket.isClosed) return false
         return runCatching {
             val iv = NatBeamCrypto.randomIv()
-            val ct = NatBeamCrypto.encryptAesGcm(roomKey, iv, payload)
+            val key = sessionKeys[socket] ?: roomKey
+            val ct = NatBeamCrypto.encryptAesGcm(key, iv, payload, frameAad(frameType))
             val out = outputStreams.getOrPut(socket) {
                 DataOutputStream(BufferedOutputStream(socket.getOutputStream(), SOCKET_BUFFER_BYTES))
             }
@@ -116,6 +125,7 @@ class DirectLanTransport(
 
     fun closeSocket(socket: Socket) {
         outputStreams.remove(socket)
+        sessionKeys.remove(socket)
         runCatching { socket.close() }
     }
 
@@ -131,7 +141,15 @@ class DirectLanTransport(
                     input.readFully(buf)
                     val iv = buf.copyOfRange(0, 12)
                     val ct = buf.copyOfRange(12, buf.size)
-                    val plain = NatBeamCrypto.decryptAesGcm(roomKey, iv, ct)
+                    val key = sessionKeys[socket] ?: roomKey
+                    val aad = frameAad(frameType)
+                    val plain = runCatching {
+                        NatBeamCrypto.decryptAesGcm(key, iv, ct, aad)
+                    }.getOrElse {
+                        // Fallback strictly to roomKey only if sessionKey was just negotiated mid-flight.
+                        if (key !== roomKey) NatBeamCrypto.decryptAesGcm(roomKey, iv, ct, aad)
+                        else throw it
+                    }
                     when (frameType) {
                         TYPE_CONTROL -> onControl(String(plain, Charsets.UTF_8), socket)
                         TYPE_BINARY -> onBinary(plain, socket)
@@ -144,6 +162,7 @@ class DirectLanTransport(
                 // Socket closed or tampered frame rejected by GCM tag
             } finally {
                 outputStreams.remove(socket)
+                sessionKeys.remove(socket)
                 runCatching { socket.close() }
                 onDisconnected(socket)
             }
@@ -152,6 +171,7 @@ class DirectLanTransport(
 
     private fun tuneSocket(socket: Socket) {
         socket.tcpNoDelay = true
+        socket.soTimeout = 30_000
         runCatching { socket.sendBufferSize = SOCKET_BUFFER_BYTES }
         runCatching { socket.receiveBufferSize = SOCKET_BUFFER_BYTES }
     }
@@ -163,6 +183,7 @@ class DirectLanTransport(
             runCatching { sock.close() }
         }
         outputStreams.clear()
+        sessionKeys.clear()
         runCatching { serverSocket?.close() }
         serverSocket = null
     }

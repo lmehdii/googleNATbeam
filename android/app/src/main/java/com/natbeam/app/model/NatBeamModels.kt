@@ -41,6 +41,7 @@ data class PeerState(
     val remoteIsHost: Boolean = false,
     val pub: String = "",
     val sasWords: String = "",
+    val isIpOnlyPaired: Boolean = false,
     val lastSeenAt: Long = System.currentTimeMillis()
 )
 

@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from 'fflate';
+import { sha256Bytes } from './sha256';
 import type { ClientInfo, DeviceType, PeerAdmissionState, TurnConfig } from './types';
 
 export const DEFAULT_WEB_BASE_URL = 'https://lmehdi.netlify.app/';
@@ -11,6 +12,9 @@ export const UI_PROGRESS_THROTTLE_MS = 120;
 export const BUFFER_LOW_THRESHOLD_BYTES = 2 * 1024 * 1024;
 export const BUFFER_HIGH_WATER_BYTES = 8 * 1024 * 1024;
 export const ENCRYPT_PIPELINE_DEPTH = 4;
+export const MAX_TRANSFER_CHUNK_SIZE = 1024 * 1024;
+export const MAX_TRANSFER_TOTAL_CHUNKS = 4_000_000;
+export const HOST_FINGERPRINT_BYTES = 16;
 
 export const DEFAULT_TRACKERS: readonly string[] = [
   'wss://tracker.openwebtorrent.com',
@@ -142,15 +146,38 @@ export function normalizeWebBaseUrl(raw: string): string {
   }
 }
 
+/**
+ * Shortens a 65-byte uncompressed P-256 public key (87 base64url chars) into a
+ * 16-byte SHA-256 fingerprint (22 base64url chars) to keep QR codes compact and fast to scan.
+ * If already a 22-char fingerprint, returns it unchanged.
+ */
+export function computeHostFingerprintB64u(pubOrFpB64u: string): string {
+  const trimmed = pubOrFpB64u.trim();
+  if (!trimmed) return '';
+  try {
+    const raw = fromBase64Url(trimmed);
+    if (raw.byteLength === HOST_FINGERPRINT_BYTES) {
+      return toBase64Url(raw);
+    }
+    const hash = sha256Bytes(raw);
+    return toBase64Url(hash.subarray(0, HOST_FINGERPRINT_BYTES));
+  } catch {
+    return '';
+  }
+}
+
 export function buildInviteUrl(
   baseUrl: string,
   roomCode: string,
   keyB64u: string,
-  hostPubB64u?: string | null,
+  hostPubOrFpB64u?: string | null,
 ): string {
   const base = normalizeWebBaseUrl(baseUrl);
   const normalizedRoom = normalizeRoomCode(roomCode);
-  const hostPart = hostPubB64u && hostPubB64u.trim() ? `&h=${encodeURIComponent(hostPubB64u.trim())}` : '';
+  const fp = hostPubOrFpB64u && hostPubOrFpB64u.trim()
+    ? computeHostFingerprintB64u(hostPubOrFpB64u)
+    : '';
+  const hostPart = fp ? `&hf=${encodeURIComponent(fp)}` : '';
   return `${base}?room=${encodeURIComponent(normalizedRoom)}#k=${encodeURIComponent(keyB64u)}${hostPart}`;
 }
 
@@ -160,6 +187,8 @@ export interface ParsedInvite {
   hasKey: boolean;
   hostPub: string | null;
   hasHostPub: boolean;
+  hostFp: string | null;
+  hasHostFp: boolean;
 }
 
 export function parseInviteInput(raw: string): ParsedInvite | null {
@@ -173,15 +202,21 @@ export function parseInviteInput(raw: string): ParsedInvite | null {
       const hashParams = new URLSearchParams(url.hash.replace(/^#/, ''));
       const keyParam = hashParams.get('k');
       const hostPubParam = hashParams.get('h');
+      const hostFpParam = hashParams.get('hf');
       if (roomParam && roomParam.trim().length > 0) {
         const cleanKey = keyParam && keyParam.trim().length > 0 ? keyParam.trim() : null;
         const cleanHostPub = hostPubParam && hostPubParam.trim().length > 0 ? hostPubParam.trim() : null;
+        const cleanHostFp = hostFpParam && hostFpParam.trim().length > 0
+          ? hostFpParam.trim()
+          : (cleanHostPub ? computeHostFingerprintB64u(cleanHostPub) : null);
         return {
           room: normalizeRoomCode(roomParam),
           key: cleanKey,
           hasKey: Boolean(cleanKey),
           hostPub: cleanHostPub,
           hasHostPub: Boolean(cleanHostPub),
+          hostFp: cleanHostFp || null,
+          hasHostFp: Boolean(cleanHostFp),
         };
       }
     } catch {
@@ -191,9 +226,29 @@ export function parseInviteInput(raw: string): ParsedInvite | null {
 
   const normalized = normalizeRoomCode(trimmed);
   if (/^[A-Z0-9-]{4,16}$/.test(normalized)) {
-    return { room: normalized, key: null, hasKey: false, hostPub: null, hasHostPub: false };
+    return {
+      room: normalized,
+      key: null,
+      hasKey: false,
+      hostPub: null,
+      hasHostPub: false,
+      hostFp: null,
+      hasHostFp: false,
+    };
   }
   return null;
+}
+
+export function validateFileOffer(
+  size: number,
+  chunkSize: number,
+  totalChunks: number,
+): boolean {
+  if (!Number.isFinite(size) || size < 0) return false;
+  if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > MAX_TRANSFER_CHUNK_SIZE) return false;
+  if (!Number.isInteger(totalChunks) || totalChunks < 0 || totalChunks > MAX_TRANSFER_TOTAL_CHUNKS) return false;
+  const expectedChunks = size === 0 ? 0 : Math.ceil(size / chunkSize);
+  return totalChunks === expectedChunks;
 }
 
 export function isPrivateLanHttpUrl(raw: string): string | null {
@@ -367,6 +422,16 @@ export function canonicalPairAckPayload(
 ): Uint8Array {
   return TEXT_ENCODER.encode(
     `natbeam-pair-v2|${normalizeRoomCode(room)}|${hostPub}|${hostEcdhPub}|${clientIdPub}|${clientEcdhPub}|${issuedAt}`,
+  );
+}
+
+export function canonicalEcdhBindingPayload(
+  room: string,
+  idPub: string,
+  ecdhPub: string,
+): Uint8Array {
+  return TEXT_ENCODER.encode(
+    `natbeam-ecdh-v2|${normalizeRoomCode(room)}|${idPub}|${ecdhPub}`,
   );
 }
 
