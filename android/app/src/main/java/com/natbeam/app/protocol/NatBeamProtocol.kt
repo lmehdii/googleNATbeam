@@ -46,7 +46,10 @@ object NatBeamProtocol {
     )
 
     private val random = SecureRandom()
-    private val PRE_ADMISSION_KINDS = setOf("hello", "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye")
+    private val PRE_ADMISSION_KINDS = setOf(
+        "hello", "hs:init", "hs:resp", "hs:confirm", "hs:error",
+        "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye"
+    )
 
     fun isHostControlKind(kind: String): Boolean =
         kind == "host:approved" || kind == "host:declined" || kind == "host:kicked"

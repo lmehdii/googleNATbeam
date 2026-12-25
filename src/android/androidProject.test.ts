@@ -14,7 +14,7 @@ test('Android project ZIP is valid and includes LAN-first discovery, Hotspot loc
   const files = unzipSync(bytes);
   const paths = Object.keys(files);
   assert.equal(paths.length, ANDROID_PROJECT_FILES.length);
-  assert.equal(paths.length, 43);
+  assert.equal(paths.length, 45);
 
   const required = [
     '.github/workflows/android-build.yml',
@@ -41,6 +41,7 @@ test('Android project ZIP is valid and includes LAN-first discovery, Hotspot loc
     'app/src/main/java/com/natbeam/app/NatBeamApp.kt',
     'app/src/main/java/com/natbeam/app/model/NatBeamModels.kt',
     'app/src/main/java/com/natbeam/app/crypto/NatBeamCrypto.kt',
+    'app/src/main/java/com/natbeam/app/crypto/NatBeamProtocolV3.kt',
     'app/src/main/java/com/natbeam/app/protocol/NatBeamProtocol.kt',
     'app/src/main/java/com/natbeam/app/storage/SecureSettingsStore.kt',
     'app/src/main/java/com/natbeam/app/storage/TempTransferStorage.kt',
@@ -60,6 +61,7 @@ test('Android project ZIP is valid and includes LAN-first discovery, Hotspot loc
     'app/src/main/java/com/natbeam/app/ui/MainActivity.kt',
     'app/src/test/java/com/natbeam/app/NatBeamProtocolTest.kt',
     'app/src/test/java/com/natbeam/app/NatBeamInteropTest.kt',
+    'app/src/test/java/com/natbeam/app/NatBeamProtocolV3Test.kt',
   ];
 
   for (const req of required) {
@@ -208,10 +210,32 @@ test('critical Android 14/15, LAN-first race, Hotspot HTTP/WS server, WebRTC bac
   assert.ok(scanner.includes('closeScannerIfIdle()'));
   assert.ok(scanner.includes('mainExecutor.execute'));
 
-  // ServerSocket sets reuseAddress before bind()
+  // Protocol v3 hardening invariants across DirectLanTransport, SecureSettingsStore, and ViewModel
   const lanTcp = byPath('app/src/main/java/com/natbeam/app/transport/DirectLanTransport.kt');
   assert.ok(lanTcp.includes('bind(InetSocketAddress(preferredPort))'));
   assert.ok(ws.includes('bind(InetSocketAddress(preferredPort))'));
+  assert.ok(lanTcp.includes('TYPE_V3_CONTROL'));
+  assert.ok(lanTcp.includes('TYPE_V3_BINARY'));
+  assert.ok(lanTcp.includes('setSessionContext'));
+  assert.equal(lanTcp.includes('if (key !== roomKey)'), false, 'DirectLanTransport must not silently fall back to roomKey');
+
+  const secureStore = byPath('app/src/main/java/com/natbeam/app/storage/SecureSettingsStore.kt');
+  assert.ok(secureStore.includes('migrateAndScrubLegacyFallbackPrefs'));
+  assert.ok(secureStore.includes('legacy.edit().clear().apply()'));
+  assert.ok(secureStore.includes('isSecureStorageAvailable'));
+
+  assert.ok(vm.includes('sendHsInit'));
+  assert.ok(vm.includes('handleV3HandshakeMessage'));
+  assert.ok(vm.includes('encryptControlV3Envelope'));
+  assert.ok(vm.includes('decryptControlV3Envelope'));
+  assert.ok(vm.includes('setSessionContext'));
+  assert.ok(vm.includes('v3Ctx?.zero()'));
+  assert.equal(vm.includes('handlePairInit'), false, 'Legacy handlePairInit must be removed');
+
+  const v3Test = byPath('app/src/test/java/com/natbeam/app/NatBeamProtocolV3Test.kt');
+  assert.ok(v3Test.includes('539fd896530101a474e23da24a54e6df'));
+  assert.ok(v3Test.includes('a01da1e07575b5ba833a1e83cd4855376d430e3815c8b36e87e77d6ece044599'));
+  assert.ok(v3Test.includes('"4890"'));
 
   // Compose UI parity & security rules
   const screen = byPath('app/src/main/java/com/natbeam/app/ui/NatBeamScreen.kt');
@@ -246,6 +270,11 @@ test('bundled offline_index.html is 100% self-contained and its pure-JS @noble c
   assert.equal(/<script[^>]+src=|<link[^>]+href=/i.test(html), false, 'offline_index.html must not depend on external assets');
   assert.equal(html.includes('crypto.subtle'), false, 'offline_index.html must use @noble pure-JS crypto over plain HTTP');
   assert.equal(html.includes('Math.random'), false, 'Must never use Math.random() for crypto/IDs');
+  assert.ok(html.includes('NATBeam-v3-transcript'), 'offline_index.html must use Protocol v3 transcript');
+  assert.ok(html.includes('nb3|i2r|ctrl|key'), 'offline_index.html must derive Protocol v3 directional keys');
+  assert.ok(html.includes('packChunkV3') && html.includes('decControlV3'));
+  assert.equal(html.includes('pair:init'), false, 'Legacy one-way pair:init must be replaced with Protocol v3 mutual auth');
+  assert.equal(html.includes('pair:ack'), false, 'Legacy one-way pair:ack must be replaced with Protocol v3 mutual auth');
 
   // Extract first inline <script> (the bundled @noble IIFE) and execute it without crypto.subtle
   const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);

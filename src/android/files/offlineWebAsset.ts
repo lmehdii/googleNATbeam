@@ -71,7 +71,7 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
     <section class="card">
       <div class="row">
         <div>
-          <div style="font-size:12px;color:var(--ink3);font-weight:600;">AES-256-GCM · ECDSA P-256 · <span id="modeLabel">Pairing</span></div>
+          <div style="font-size:12px;color:var(--ink3);font-weight:600;">Protocol v3 · AES-256-GCM · ECDSA P-256 · <span id="modeLabel">Pairing</span></div>
           <div id="roomDisplay" class="mono" style="font-size:18px;font-weight:800;margin-top:2px;">—</div>
         </div>
         <div id="hostStatus" class="pill warn">Waiting for Host</div>
@@ -247,19 +247,248 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
       ct: buf.subarray(1 + idLen + 16)
     };
   }
+  const V3_VERSION = 3;
+  const V3_SUITE = "P256-HKDF-SHA256-AES256GCM";
+  const V3_FRAME_MAGIC = 0x03;
+  const DIR_I2R = 1;
+  const DIR_R2I = 2;
+  const REPLAY_SIZE = 256;
+  const SAS_WORDS_256 = [
+    "acorn","adobe","agate","alder","amber","anchor","anvil","apple","apron","arbor","arch","aspen","atlas","attic","badge","bamboo",
+    "basil","basin","beach","beacon","beech","bell","berry","birch","bison","blade","bloom","board","boat","bolt","book","booth",
+    "bough","bowl","branch","brass","bread","brick","bridge","brook","brush","buckle","bulb","buoy","cabin","cable","cactus","cairn",
+    "camel","canal","candle","canoe","canyon","cape","card","carpet","cart","carve","castle","cedar","cellar","chain","chalk","chart",
+    "chest","chime","chip","cider","cinder","circle","clamp","clay","cliff","cloak","clock","cloud","clover","coach","coast","cobalt",
+    "coin","collar","comet","cone","copper","coral","cord","cork","corner","cotton","cove","craft","crane","crate","creek","crest",
+    "crown","crumb","cube","cup","curve","daisy","dawn","deck","delta","denim","desk","dial","dock","dome","door","dove",
+    "drift","drum","dune","dusk","eagle","earth","easel","echo","edge","elm","ember","entry","fable","falcon","farm","fence",
+    "fern","ferry","field","fig","finch","fjord","flag","flame","flask","flax","flint","flock","floor","flour","flute","foam",
+    "fog","ford","forest","forge","fork","fort","fox","frame","frost","fruit","gable","garden","gate","gauge","gecko","gem",
+    "giant","ginger","glade","glass","glen","globe","glove","gold","goose","grain","grape","grass","gravel","grove","guide","gull",
+    "harbor","harp","hatch","haven","hawk","hazel","hearth","heath","hedge","helm","herb","heron","hill","hinge","hive","hollow",
+    "honey","hood","hook","horn","horse","house","hull","index","ink","inlet","iris","iron","island","ivory","jade","jar",
+    "jay","jet","joint","keel","kelp","kernel","kettle","key","kiln","kite","knot","label","lace","ladder","lake","lamp",
+    "lance","lane","larch","lark","latch","lawn","leaf","ledge","lemon","lens","level","lichen","light","lilac","lime","linen",
+    "link","lion","lock","lodge","loft","log","loom","loop","lotus","lute","lynx","maple","marble","marsh","mast","meadow"
+  ];
+  function u8(v) { return new Uint8Array([v & 0xff]); }
+  function u32be(v) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, v >>> 0, false); return b; }
+  function u64be(v) {
+    const b = new Uint8Array(8);
+    const dv = new DataView(b.buffer);
+    dv.setUint32(0, Math.floor(v / 4294967296) >>> 0, false);
+    dv.setUint32(4, v >>> 0, false);
+    return b;
+  }
+  function readU64be(bytes, off) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset + off, 8);
+    return dv.getUint32(0, false) * 4294967296 + dv.getUint32(4, false);
+  }
+  function concatBytes(...parts) {
+    let total = 0; for (const p of parts) total += p.length;
+    const out = new Uint8Array(total); let pos = 0;
+    for (const p of parts) { out.set(p, pos); pos += p.length; }
+    return out;
+  }
+  function canonicalBytes(...fields) {
+    const enc = fields.map((f) => typeof f === "string" ? TE.encode(f) : f);
+    let total = 0; for (const p of enc) total += 4 + p.length;
+    const out = new Uint8Array(total); const dv = new DataView(out.buffer); let pos = 0;
+    for (const p of enc) { dv.setUint32(pos, p.length, false); pos += 4; out.set(p, pos); pos += p.length; }
+    return out;
+  }
+  function ctEq(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    let d = 0; for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+    return d === 0;
+  }
+  function hmacSha256(key, msg) {
+    const bs = 64;
+    const k = key.length > bs ? N.sha256(key) : key;
+    const ipad = new Uint8Array(bs); const opad = new Uint8Array(bs);
+    for (let i = 0; i < bs; i++) { const kv = i < k.length ? k[i] : 0; ipad[i] = kv ^ 0x36; opad[i] = kv ^ 0x5c; }
+    return N.sha256(concatBytes(opad, N.sha256(concatBytes(ipad, msg))));
+  }
+  function hkdfExtract(salt, ikm) {
+    return hmacSha256(salt && salt.length ? salt : new Uint8Array(32), ikm);
+  }
+  function hkdfExpand(prk, info, len) {
+    const n = Math.ceil(len / 32);
+    const out = new Uint8Array(n * 32);
+    let prev = new Uint8Array(0);
+    for (let i = 1; i <= n; i++) {
+      prev = hmacSha256(prk, concatBytes(prev, info, u8(i)));
+      out.set(prev, (i - 1) * 32);
+    }
+    return out.subarray(0, len);
+  }
+  function validateP256Point(raw) {
+    if (!raw || raw.length !== 65 || raw[0] !== 0x04) return false;
+    let xo = 0, yo = 0;
+    for (let i = 1; i < 33; i++) xo |= raw[i];
+    for (let i = 33; i < 65; i++) yo |= raw[i];
+    return xo !== 0 && yo !== 0;
+  }
+  function v3SessionId(r, iNonce, rNonce) {
+    return N.sha256(canonicalBytes("NATBeam-v3-sid", normRoom(r), iNonce, rNonce)).subarray(0, 16);
+  }
+  function v3TranscriptHash(t) {
+    return N.sha256(canonicalBytes(
+      "NATBeam-v3-transcript", u8(V3_VERSION), V3_SUITE, normRoom(t.roomCode), t.sessionId,
+      t.transport, t.initiatorInstanceId, t.responderInstanceId,
+      t.initiatorIdPub, t.responderIdPub, t.initiatorEcdhPub, t.responderEcdhPub,
+      t.initiatorNonce, t.responderNonce,
+      u8(t.initiatorIsHost ? 1 : 0), u8(t.responderIsHost ? 1 : 0),
+      t.hasRoomKey ? "v3|rk=1" : "v3|rk=0"
+    ));
+  }
+  function v3SigPayload(role, tHash) {
+    return canonicalBytes(role === "initiator" ? "NATBeam-v3-sig-init" : "NATBeam-v3-sig-resp", tHash);
+  }
+  function v3DeriveSchedule(sharedX32, tHash, rk32) {
+    const ikm = rk32 ? concatBytes(sharedX32, rk32) : sharedX32;
+    const prk = hkdfExtract(tHash, ikm);
+    const exp = (lbl, len) => hkdfExpand(prk, TE.encode(lbl), len);
+    return {
+      i2rCtrlKey: exp("nb3|i2r|ctrl|key", 32),
+      r2iCtrlKey: exp("nb3|r2i|ctrl|key", 32),
+      i2rDataKey: exp("nb3|i2r|data|key", 32),
+      r2iDataKey: exp("nb3|r2i|data|key", 32),
+      i2rCtrlIvSalt: exp("nb3|i2r|ctrl|iv", 4),
+      r2iCtrlIvSalt: exp("nb3|r2i|ctrl|iv", 4),
+      i2rDataIvSalt: exp("nb3|i2r|data|iv", 4),
+      r2iDataIvSalt: exp("nb3|r2i|data|iv", 4),
+      confirmInitKey: exp("nb3|confirm|init", 32),
+      confirmRespKey: exp("nb3|confirm|resp", 32),
+      sasSecret: exp("nb3|sas", 32)
+    };
+  }
+  function v3ConfirmMac(role, key, tHash) {
+    return hmacSha256(key, canonicalBytes(role === "initiator" ? "NATBeam-v3-confirm-init" : "NATBeam-v3-confirm-resp", tHash));
+  }
+  function v3DeriveSas(sasSecret, tHash) {
+    const d = N.sha256(canonicalBytes("NATBeam-v3-sas", sasSecret, tHash));
+    const words = [0,1,2,3,4,5].map((i) => SAS_WORDS_256[d[i]]);
+    const code = String((((d[6] << 8) | d[7]) % 10000)).padStart(4, "0");
+    return { words, code };
+  }
+  function v3Iv(salt, seq) { return concatBytes(salt, u64be(seq)); }
+  function v3CtrlAad(sid, dir, seq) { return canonicalBytes("nb3-ctrl", u8(V3_VERSION), sid, u8(dir), u64be(seq)); }
+  function v3DataAad(sid, dir, seq, id, idx) { return canonicalBytes("nb3-data", u8(V3_VERSION), sid, u8(dir), u64be(seq), id, u32be(idx)); }
+  function makeReplayWindow() {
+    let maxSeq = -1;
+    const words = new Uint32Array(REPLAY_SIZE / 32);
+    return {
+      canAccept(seq) {
+        if (!Number.isInteger(seq) || seq < 0 || seq > 0xffffffff) return false;
+        if (maxSeq < 0 || seq > maxSeq) return true;
+        const delta = maxSeq - seq;
+        if (delta >= REPLAY_SIZE) return false;
+        return ((words[delta >>> 5] >>> (delta & 31)) & 1) === 0;
+      },
+      mark(seq) {
+        if (!this.canAccept(seq)) return false;
+        if (maxSeq < 0) { maxSeq = seq; words.fill(0); words[0] = 1; return true; }
+        if (seq > maxSeq) {
+          const shift = seq - maxSeq;
+          if (shift >= REPLAY_SIZE) { words.fill(0); }
+          else {
+            const ws = shift >>> 5; const bs = shift & 31;
+            for (let i = words.length - 1; i >= 0; i--) {
+              const src = i - ws;
+              if (src < 0) { words[i] = 0; continue; }
+              let v = (words[src] << bs) >>> 0;
+              if (bs > 0 && src - 1 >= 0) v = (v | (words[src - 1] >>> (32 - bs))) >>> 0;
+              words[i] = v;
+            }
+          }
+          maxSeq = seq; words[0] = (words[0] | 1) >>> 0; return true;
+        }
+        const delta = maxSeq - seq;
+        words[delta >>> 5] = (words[delta >>> 5] | (1 << (delta & 31))) >>> 0;
+        return true;
+      }
+    };
+  }
+  function createV3Ctx(role, sid, sch) {
+    const isInit = role === "initiator";
+    return {
+      role, sessionId: sid.slice(),
+      sendDir: isInit ? DIR_I2R : DIR_R2I,
+      recvDir: isInit ? DIR_R2I : DIR_I2R,
+      sendCtrlKey: (isInit ? sch.i2rCtrlKey : sch.r2iCtrlKey).slice(),
+      recvCtrlKey: (isInit ? sch.r2iCtrlKey : sch.i2rCtrlKey).slice(),
+      sendDataKey: (isInit ? sch.i2rDataKey : sch.r2iDataKey).slice(),
+      recvDataKey: (isInit ? sch.r2iDataKey : sch.i2rDataKey).slice(),
+      sendCtrlSalt: (isInit ? sch.i2rCtrlIvSalt : sch.r2iCtrlIvSalt).slice(),
+      recvCtrlSalt: (isInit ? sch.r2iCtrlIvSalt : sch.i2rCtrlIvSalt).slice(),
+      sendDataSalt: (isInit ? sch.i2rDataIvSalt : sch.r2iDataIvSalt).slice(),
+      recvDataSalt: (isInit ? sch.r2iDataIvSalt : sch.i2rDataIvSalt).slice(),
+      sendCtrlSeq: 0, sendDataSeq: 0,
+      recvCtrlReplay: makeReplayWindow(), recvDataReplay: makeReplayWindow()
+    };
+  }
+  function zeroV3Ctx(ctx) {
+    if (!ctx) return;
+    ctx.sendCtrlKey.fill(0); ctx.recvCtrlKey.fill(0);
+    ctx.sendDataKey.fill(0); ctx.recvDataKey.fill(0);
+    ctx.sessionId.fill(0);
+  }
+  function packChunkV3(id, idx, seq, ct) {
+    const idb = TE.encode(id);
+    const out = new Uint8Array(2 + idb.length + 12 + ct.length);
+    out[0] = V3_FRAME_MAGIC; out[1] = idb.length;
+    out.set(idb, 2);
+    new DataView(out.buffer).setUint32(2 + idb.length, idx >>> 0, false);
+    out.set(u64be(seq), 2 + idb.length + 4);
+    out.set(ct, 2 + idb.length + 12);
+    return out;
+  }
+  function unpackChunkV3(buf) {
+    if (buf.length < 31 || buf[0] !== V3_FRAME_MAGIC) throw new Error("Unsupported v3 chunk");
+    const idLen = buf[1]; const hdr = 2 + idLen + 12;
+    if (!idLen || buf.length < hdr + 16) throw new Error("Malformed v3 chunk");
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    return {
+      id: TD.decode(buf.subarray(2, 2 + idLen)),
+      idx: dv.getUint32(2 + idLen, false),
+      seq: readU64be(buf, 2 + idLen + 4),
+      ct: buf.subarray(hdr)
+    };
+  }
+  function encControlV3(ctx, obj) {
+    const seq = ctx.sendCtrlSeq++;
+    const iv = v3Iv(ctx.sendCtrlSalt, seq);
+    const aad = v3CtrlAad(ctx.sessionId, ctx.sendDir, seq);
+    const ct = N.gcm(ctx.sendCtrlKey, iv, aad).encrypt(TE.encode(JSON.stringify(obj)));
+    return JSON.stringify({ _nb3: { s: seq, ct: b64uEnc(ct) } });
+  }
+  function decControlV3(ctx, env) {
+    const s = env && env._nb3 ? env._nb3.s : -1;
+    const ctB = env && env._nb3 ? env._nb3.ct : "";
+    if (!Number.isInteger(s) || !ctB || !ctx.recvCtrlReplay.canAccept(s)) throw new Error("Replay/bad ctrl");
+    const pt = N.gcm(ctx.recvCtrlKey, v3Iv(ctx.recvCtrlSalt, s), v3CtrlAad(ctx.sessionId, ctx.recvDir, s)).decrypt(b64uDec(ctB));
+    if (!ctx.recvCtrlReplay.mark(s)) throw new Error("Replay ctrl");
+    return JSON.parse(TD.decode(pt));
+  }
   function encControl(keyBytes, obj) {
     const iv = randBytes(12);
-    const pt = TE.encode(JSON.stringify(obj));
-    const ct = N.gcm(keyBytes, iv).encrypt(pt);
+    const ct = N.gcm(keyBytes, iv).encrypt(TE.encode(JSON.stringify(obj)));
     return JSON.stringify({ _wt: { iv: b64uEnc(iv), ct: b64uEnc(ct) } });
   }
   function decControl(keyBytes, raw) {
     const env = JSON.parse(raw);
     if (!env || !env._wt || !env._wt.iv || !env._wt.ct) return null;
-    const iv = b64uDec(env._wt.iv);
-    const ct = b64uDec(env._wt.ct);
-    const pt = N.gcm(keyBytes, iv).decrypt(ct);
+    const pt = N.gcm(keyBytes, b64uDec(env._wt.iv)).decrypt(b64uDec(env._wt.ct));
     return JSON.parse(TD.decode(pt));
+  }
+  function signV3(role, tHash) {
+    const sig = N.p256.sign(v3SigPayload(role, tHash), idPriv, { prehash: true, lowS: false });
+    return b64uEnc(sig);
+  }
+  function verifyV3(pubBytes, role, tHash, sigB64u) {
+    try { return N.p256.verify(b64uDec(sigB64u), v3SigPayload(role, tHash), pubBytes, { prehash: true, lowS: false }); }
+    catch (e) { return false; }
   }
 
   const sp = new URLSearchParams(location.search);
@@ -270,12 +499,17 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
   let pinnedHostFp = hp.get("hf") || (pinnedHostPub ? computeHostFp(pinnedHostPub) : "");
   const BLOB_GRACE_MS = 10 * 60 * 1000;
   let keyBytes = null;
+  let v3Ctx = null;
+  let v3Sas = null;
+  let pendingHs = null;
   const isIpOnlyMode = !(room && urlKeyRaw);
   const idPriv = N.p256.utils.randomSecretKey();
   const idPubBytes = N.p256.getPublicKey(idPriv, false);
   const idPubB64u = b64uEnc(idPubBytes);
   const ecdhPriv = N.p256.utils.randomSecretKey();
-  const ecdhPubB64u = b64uEnc(N.p256.getPublicKey(ecdhPriv, false));
+  const ecdhPubBytes = N.p256.getPublicKey(ecdhPriv, false);
+  const ecdhPubB64u = b64uEnc(ecdhPubBytes);
+  const localNonce = randBytes(32);
   const myInstanceId = uuid();
   const client = detectClient();
 
@@ -322,7 +556,10 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
     elNoteBtn.disabled = !ok;
   }
   function showSas() {
-    if (room && pinnedHostPub) {
+    if (v3Sas) {
+      elSas.textContent = "Verify: " + v3Sas.words.join(" · ") + "  [" + v3Sas.code + "]";
+      elSas.classList.remove("hidden");
+    } else if (room && pinnedHostPub) {
       const words = computePairwiseSas(room, idPubB64u, pinnedHostPub);
       elSas.textContent = "Verify: " + words.join("-");
       elSas.classList.remove("hidden");
@@ -432,15 +669,23 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
   }
 
   function sendEncrypted(obj) {
-    if (!ws || ws.readyState !== 1 || !keyBytes) return;
-    ws.send(encControl(keyBytes, obj));
+    if (!ws || ws.readyState !== 1) return;
+    if (v3Ctx) { ws.send(encControlV3(v3Ctx, obj)); return; }
+    if (keyBytes) ws.send(encControl(keyBytes, obj));
   }
-  function sendHello() {
-    sendEncrypted({
-      kind: "hello", name: client.name, deviceType: client.deviceType,
-      os: client.os, browser: client.browser, isHost: false,
-      createdAt: Date.now(), instanceId: myInstanceId, pub: idPubB64u
-    });
+  function sendHsInit() {
+    const msg = {
+      kind: "hs:init", v: V3_VERSION, suite: V3_SUITE,
+      room: isIpOnlyMode ? "" : room, instanceId: myInstanceId,
+      idPub: idPubB64u, ecdhPub: ecdhPubB64u, nonce: b64uEnc(localNonce),
+      isHost: false, createdAt: Date.now(), hasRoomKey: !isIpOnlyMode,
+      name: client.name, deviceType: client.deviceType, os: client.os, browser: client.browser
+    };
+    if (isIpOnlyMode) {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg));
+    } else {
+      sendEncrypted(msg);
+    }
   }
   function stopHeartbeat() {
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
@@ -448,15 +693,16 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
   function startHeartbeat() {
     stopHeartbeat();
     heartbeatTimer = setInterval(() => {
-      if (ws && ws.readyState === 1 && keyBytes) sendEncrypted({ kind: "ping", ts: Date.now() });
+      if (ws && ws.readyState === 1 && v3Ctx) sendEncrypted({ kind: "ping", ts: Date.now() });
     }, 8000);
   }
   function endSession() {
     sessionClosed = true;
     stopHeartbeat();
-    try { if (ws && ws.readyState === 1 && keyBytes) sendEncrypted({ kind: "bye", reason: "session_ended" }); } catch (e) {}
+    try { if (ws && ws.readyState === 1 && v3Ctx) sendEncrypted({ kind: "bye", reason: "session_ended" }); } catch (e) {}
     try { if (ws) ws.close(); } catch (e) {}
-    ws = null; keyBytes = null; setControlsEnabled(false);
+    ws = null; zeroV3Ctx(v3Ctx); v3Ctx = null;
+    if (keyBytes) keyBytes.fill(0); keyBytes = null; pendingHs = null; setControlsEnabled(false);
     blobTimers.forEach((tm) => clearTimeout(tm)); blobTimers.clear();
     blobs.forEach((u) => URL.revokeObjectURL(u)); blobs.clear();
     activeSends.clear(); cancelledSends.clear();
@@ -507,7 +753,7 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
   }
 
   async function sendFile(file) {
-    if (!approved || !keyBytes || !ws || ws.readyState !== 1) return;
+    if (!approved || !v3Ctx || !ws || ws.readyState !== 1) return;
     const id = uuid();
     const name = safeName(file.name);
     const totalSize = file.size || 0;
@@ -519,15 +765,17 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
     const hasher = N.sha256.create();
     try {
       for (let i = 0; i < total; i++) {
-        if (cancelledSends.has(id) || !ws || ws.readyState !== 1 || !keyBytes) break;
+        if (cancelledSends.has(id) || !ws || ws.readyState !== 1 || !v3Ctx) break;
         await waitWsBuffer();
         const start = i * CHUNK_SIZE;
         const end = Math.min(totalSize, start + CHUNK_SIZE);
         const slice = new Uint8Array(await file.slice(start, end).arrayBuffer());
         hasher.update(slice);
-        const iv = randBytes(12);
-        const ct = N.gcm(keyBytes, iv, chunkAad(id, i)).encrypt(slice);
-        ws.send(packChunk(id, i, iv, ct));
+        const seq = v3Ctx.sendDataSeq++;
+        const iv = v3Iv(v3Ctx.sendDataSalt, seq);
+        const aad = v3DataAad(v3Ctx.sessionId, v3Ctx.sendDir, seq, id, i);
+        const ct = N.gcm(v3Ctx.sendDataKey, iv, aad).encrypt(slice);
+        ws.send(packChunkV3(id, i, seq, ct));
         if (i + 1 === total || i % 4 === 0) {
           transfers.set(id, { id, name, size: totalSize, pct: totalSize ? Math.round((end / totalSize) * 100) : 100, status: "active", detail: fmtBytes(end) + " / " + fmtBytes(totalSize), ts: Date.now() });
           renderTransfers();
@@ -615,6 +863,60 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
     }
   }
 
+  function handleHsResp(p) {
+    if (!p || p.kind !== "hs:resp" || p.v !== V3_VERSION || p.suite !== V3_SUITE) return;
+    if (!p.room || !p.idPub || !p.ecdhPub || !p.nonce || !p.sig || !p.mac || !p.instanceId) return;
+    const msgRoom = normRoom(p.room);
+    if (!isIpOnlyMode && msgRoom !== room) { elMsg.textContent = "Room code mismatch."; return; }
+    const hostIdPub = b64uDec(p.idPub);
+    const hostEcdhPub = b64uDec(p.ecdhPub);
+    const hostNonce = b64uDec(p.nonce);
+    if (!validateP256Point(hostIdPub) || !validateP256Point(hostEcdhPub) || hostNonce.length !== 32) return;
+    if (pinnedHostPub && p.idPub !== pinnedHostPub) { elMsg.textContent = "Host key mismatch."; return; }
+    if (pinnedHostFp && computeHostFp(p.idPub) !== pinnedHostFp) { elMsg.textContent = "Host fingerprint mismatch."; return; }
+    const hasRk = !isIpOnlyMode && Boolean(keyBytes && keyBytes.length === 32);
+    const sid = v3SessionId(msgRoom, localNonce, hostNonce);
+    const tHash = v3TranscriptHash({
+      roomCode: msgRoom, sessionId: sid, transport: "hotspot_ws",
+      initiatorInstanceId: myInstanceId, responderInstanceId: String(p.instanceId),
+      initiatorIdPub: idPubBytes, responderIdPub: hostIdPub,
+      initiatorEcdhPub: ecdhPubBytes, responderEcdhPub: hostEcdhPub,
+      initiatorNonce: localNonce, responderNonce: hostNonce,
+      initiatorIsHost: false, responderIsHost: true, hasRoomKey: hasRk
+    });
+    if (!verifyV3(hostIdPub, "responder", tHash, p.sig)) {
+      elMsg.textContent = "Rejected forged Host handshake signature.";
+      return;
+    }
+    const sharedX = N.p256.getSharedSecret(ecdhPriv, hostEcdhPub, false).slice(1, 33);
+    const sch = v3DeriveSchedule(sharedX, tHash, hasRk ? keyBytes : null);
+    const expectedRespMac = v3ConfirmMac("responder", sch.confirmRespKey, tHash);
+    if (!ctEq(b64uDec(p.mac), expectedRespMac)) {
+      elMsg.textContent = "Host key confirmation failed.";
+      return;
+    }
+    const initSig = signV3("initiator", tHash);
+    const initMac = v3ConfirmMac("initiator", sch.confirmInitKey, tHash);
+    room = msgRoom;
+    pinnedHostPub = p.idPub;
+    pinnedHostFp = computeHostFp(p.idPub);
+    elRoom.textContent = room;
+    v3Sas = v3DeriveSas(sch.sasSecret, tHash);
+    const ctx = createV3Ctx("initiator", sid, sch);
+    const confirmMsg = { kind: "hs:confirm", v: V3_VERSION, sig: initSig, mac: b64uEnc(initMac) };
+    if (isIpOnlyMode) {
+      ws.send(JSON.stringify(confirmMsg));
+    } else {
+      ws.send(encControl(keyBytes, confirmMsg));
+      keyBytes.fill(0);
+      keyBytes = null;
+    }
+    v3Ctx = ctx;
+    startHeartbeat();
+    showSas();
+    elMsg.textContent = "Protocol v3 session verified. Compare Verify words and wait for Host Accept.";
+  }
+
   function connect() {
     if (!isIpOnlyMode) {
       try {
@@ -632,60 +934,37 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
     ws.binaryType = "arraybuffer";
     ws.onopen = () => {
       elConn.textContent = "Connected"; elConn.className = "pill ok";
-      startHeartbeat();
-      if (isIpOnlyMode) {
-        elMsg.textContent = "Performing ECDH P-256 key agreement with Host…";
-        ws.send(JSON.stringify({
-          kind: "pair:init", ecdhPub: ecdhPubB64u, idPub: idPubB64u,
-          name: client.name, deviceType: client.deviceType, os: client.os,
-          browser: client.browser, instanceId: myInstanceId
-        }));
-      } else {
-        elMsg.textContent = "Waiting for Host to verify & approve this device…";
-        sendHello();
-      }
+      elMsg.textContent = "Running Protocol v3 mutual P-256 handshake…";
+      sendHsInit();
     };
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") {
-        if (isIpOnlyMode && !keyBytes) {
-          try {
-            const p = JSON.parse(ev.data);
-            if (p && p.kind === "pair:ack" && p.ecdhPub && p.hostPub && p.room && p.sig && p.issuedAt) {
-              const payload = canonicalPairAckPayload(p.room, p.hostPub, p.ecdhPub, idPubB64u, ecdhPubB64u, p.issuedAt);
-              const sigOk = N.p256.verify(b64uDec(p.sig), payload, b64uDec(p.hostPub), { prehash: true, lowS: false });
-              if (!sigOk) {
-                elMsg.textContent = "Host pairing signature failed verification.";
-                return;
-              }
-              room = normRoom(p.room);
-              pinnedHostPub = p.hostPub;
-              pinnedHostFp = computeHostFp(p.hostPub);
-              elRoom.textContent = room;
-              const sharedX = N.p256.getSharedSecret(ecdhPriv, b64uDec(p.ecdhPub), false).slice(1, 33);
-              const sortedEcdh = [p.ecdhPub, ecdhPubB64u].sort();
-              keyBytes = N.sha256(TE.encode("natbeam-pair-key-v2|" + room + "|" + b64uEnc(sharedX) + "|" + sortedEcdh[0] + "|" + sortedEcdh[1]));
-              showSas();
-              elMsg.textContent = "Paired via ECDH. Compare Verify words and wait for Host Accept.";
-              sendHello();
-            }
-          } catch (e) {
-            elMsg.textContent = "Could not complete pairing handshake.";
-          }
+        let env;
+        try { env = JSON.parse(ev.data); } catch (e) { return; }
+        if (v3Ctx) {
+          // Strict no-downgrade: once v3Ctx is active, only _nb3 envelopes are accepted.
+          if (!env || !env._nb3) return;
+          try { handleEncryptedMsg(decControlV3(v3Ctx, env)); }
+          catch (e) { elMsg.textContent = "Rejected tampered or replayed control frame."; }
           return;
         }
-        if (!keyBytes) return;
         try {
-          const msg = decControl(keyBytes, ev.data);
-          handleEncryptedMsg(msg);
+          let msg = null;
+          if (isIpOnlyMode && env && env.kind === "hs:resp") msg = env;
+          else if (!isIpOnlyMode && keyBytes && env && env._wt) msg = decControl(keyBytes, ev.data);
+          if (msg && msg.kind === "hs:resp") handleHsResp(msg);
+          else if (msg && msg.kind === "hs:error") elMsg.textContent = msg.reason || "Handshake rejected.";
         } catch (e) {
-          elMsg.textContent = "Encrypted message decryption failed (key mismatch).";
+          elMsg.textContent = "Could not complete Protocol v3 handshake.";
         }
-      } else if (approved && keyBytes) {
+      } else if (approved && v3Ctx) {
         try {
-          const u = unpackChunk(new Uint8Array(ev.data));
+          const u = unpackChunkV3(new Uint8Array(ev.data));
           const rec = incoming.get(u.id);
           if (!rec || u.idx < 0 || u.idx >= rec.total) return;
-          const pt = N.gcm(keyBytes, u.iv, chunkAad(u.id, u.idx)).decrypt(u.ct);
+          if (!v3Ctx.recvDataReplay.canAccept(u.seq)) return;
+          const pt = N.gcm(v3Ctx.recvDataKey, v3Iv(v3Ctx.recvDataSalt, u.seq), v3DataAad(v3Ctx.sessionId, v3Ctx.recvDir, u.seq, u.id, u.idx)).decrypt(u.ct);
+          if (!v3Ctx.recvDataReplay.mark(u.seq)) return;
           if (!rec.chunks[u.idx]) { rec.chunks[u.idx] = pt; rec.got++; rec.bytes += pt.length; }
           if (rec.got >= rec.total || rec.got % 4 === 0) {
             transfers.set(u.id, { id: u.id, name: rec.name, size: rec.size, pct: rec.size ? Math.round((rec.bytes / rec.size) * 100) : 100, status: "active", detail: fmtBytes(rec.bytes) + " / " + fmtBytes(rec.size), ts: Date.now() });
@@ -699,6 +978,8 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
     };
     ws.onclose = () => {
       stopHeartbeat();
+      zeroV3Ctx(v3Ctx); v3Ctx = null;
+      if (keyBytes) keyBytes.fill(0); keyBytes = null;
       setControlsEnabled(false);
       if (!sessionClosed) {
         elConn.textContent = "Disconnected"; elConn.className = "pill bad";
@@ -730,7 +1011,7 @@ const OFFLINE_INDEX_HTML = `<!doctype html>
   elEndBtn.onclick = endSession;
   elReconnect.onclick = () => location.reload();
   window.addEventListener("pagehide", () => {
-    try { if (ws && ws.readyState === 1 && keyBytes) sendEncrypted({ kind: "bye", reason: "pagehide" }); } catch (e) {}
+    try { if (ws && ws.readyState === 1 && v3Ctx) sendEncrypted({ kind: "bye", reason: "pagehide" }); } catch (e) {}
   });
   connect();
 })();

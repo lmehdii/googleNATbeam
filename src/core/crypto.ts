@@ -5,7 +5,22 @@ import {
   toBase64Url,
   toLatin1BinaryString,
 } from './protocol';
-import type { ControlEnvelope, ControlMessage } from './types';
+import {
+  DIR_I2R,
+  DIR_R2I,
+  ReplayWindow,
+  SeqCounter,
+  buildCtrlAad,
+  buildDataAad,
+  buildDirectionalIv,
+  clearBytes,
+  packBinaryChunkV3,
+  unpackBinaryChunkV3,
+  type DirectionCode,
+  type HandshakeRole,
+  type SessionKeyScheduleRaw,
+} from './protocolV3';
+import type { ControlEnvelope, ControlMessage, V3ControlEnvelope } from './types';
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
@@ -73,7 +88,7 @@ export interface IdentityKeyPair {
 export async function generateIdentityKeypair(): Promise<IdentityKeyPair> {
   const kp = await getSubtle().generateKey(
     { name: 'ECDSA', namedCurve: 'P-256' },
-    true,
+    false,
     ['sign', 'verify'],
   );
   const rawPub = new Uint8Array(await getSubtle().exportKey('raw', kp.publicKey));
@@ -242,7 +257,7 @@ export interface EcdhKeyPair {
 export async function generateEcdhKeypair(): Promise<EcdhKeyPair> {
   const kp = await getSubtle().generateKey(
     { name: 'ECDH', namedCurve: 'P-256' },
-    true,
+    false,
     ['deriveBits'],
   );
   const rawPub = new Uint8Array(await getSubtle().exportKey('raw', kp.publicKey));
@@ -302,4 +317,166 @@ export async function derivePairSessionKey(
     ['encrypt', 'decrypt'],
   );
 }
+
+export interface V3SessionContext {
+  role: HandshakeRole;
+  sessionId: Uint8Array;
+  sendDir: DirectionCode;
+  recvDir: DirectionCode;
+  sendCtrlKey: CryptoKey;
+  recvCtrlKey: CryptoKey;
+  sendDataKey: CryptoKey;
+  recvDataKey: CryptoKey;
+  sendCtrlSalt: Uint8Array;
+  recvCtrlSalt: Uint8Array;
+  sendDataSalt: Uint8Array;
+  recvDataSalt: Uint8Array;
+  sendCtrlSeq: SeqCounter;
+  sendDataSeq: SeqCounter;
+  recvCtrlReplay: ReplayWindow;
+  recvDataReplay: ReplayWindow;
+}
+
+async function importRawAesNonExtractable(raw: Uint8Array, usage: KeyUsage[]): Promise<CryptoKey> {
+  return getSubtle().importKey(
+    'raw',
+    raw as BufferSource,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usage,
+  );
+}
+
+/**
+ * Instantiates a Protocol v3 directional session context with independent non-extractable
+ * Web Crypto keys, salts, monotonic send counters, and 256-slot receive replay windows.
+ * Zeroes raw HKDF key buffers immediately after import.
+ */
+export async function createV3SessionContext(
+  role: HandshakeRole,
+  sessionId: Uint8Array,
+  raw: SessionKeyScheduleRaw,
+): Promise<V3SessionContext> {
+  const isInit = role === 'initiator';
+  const sendCtrlRaw = isInit ? raw.i2rCtrlKey : raw.r2iCtrlKey;
+  const recvCtrlRaw = isInit ? raw.r2iCtrlKey : raw.i2rCtrlKey;
+  const sendDataRaw = isInit ? raw.i2rDataKey : raw.r2iDataKey;
+  const recvDataRaw = isInit ? raw.r2iDataKey : raw.i2rDataKey;
+
+  const [sendCtrlKey, recvCtrlKey, sendDataKey, recvDataKey] = await Promise.all([
+    importRawAesNonExtractable(sendCtrlRaw, ['encrypt']),
+    importRawAesNonExtractable(recvCtrlRaw, ['decrypt']),
+    importRawAesNonExtractable(sendDataRaw, ['encrypt']),
+    importRawAesNonExtractable(recvDataRaw, ['decrypt']),
+  ]);
+
+  const sendCtrlSalt = (isInit ? raw.i2rCtrlIvSalt : raw.r2iCtrlIvSalt).slice();
+  const recvCtrlSalt = (isInit ? raw.r2iCtrlIvSalt : raw.i2rCtrlIvSalt).slice();
+  const sendDataSalt = (isInit ? raw.i2rDataIvSalt : raw.r2iDataIvSalt).slice();
+  const recvDataSalt = (isInit ? raw.r2iDataIvSalt : raw.i2rDataIvSalt).slice();
+
+  clearBytes(raw.i2rCtrlKey);
+  clearBytes(raw.r2iCtrlKey);
+  clearBytes(raw.i2rDataKey);
+  clearBytes(raw.r2iDataKey);
+
+  return {
+    role,
+    sessionId: sessionId.slice(),
+    sendDir: isInit ? DIR_I2R : DIR_R2I,
+    recvDir: isInit ? DIR_R2I : DIR_I2R,
+    sendCtrlKey,
+    recvCtrlKey,
+    sendDataKey,
+    recvDataKey,
+    sendCtrlSalt,
+    recvCtrlSalt,
+    sendDataSalt,
+    recvDataSalt,
+    sendCtrlSeq: new SeqCounter(),
+    sendDataSeq: new SeqCounter(),
+    recvCtrlReplay: new ReplayWindow(),
+    recvDataReplay: new ReplayWindow(),
+  };
+}
+
+export function destroyV3SessionContext(ctx: V3SessionContext): void {
+  clearBytes(ctx.sessionId);
+  clearBytes(ctx.sendCtrlSalt);
+  clearBytes(ctx.recvCtrlSalt);
+  clearBytes(ctx.sendDataSalt);
+  clearBytes(ctx.recvDataSalt);
+  ctx.recvCtrlReplay.reset();
+  ctx.recvDataReplay.reset();
+}
+
+export async function encryptControlV3(
+  ctx: V3SessionContext,
+  message: ControlMessage,
+): Promise<V3ControlEnvelope> {
+  const seq = ctx.sendCtrlSeq.allocate();
+  const iv = buildDirectionalIv(ctx.sendCtrlSalt, seq);
+  const aad = buildCtrlAad(ctx.sessionId, ctx.sendDir, seq);
+  const plain = TEXT_ENCODER.encode(JSON.stringify(message));
+  const ct = await aesGcmEncrypt(ctx.sendCtrlKey, iv, plain, aad);
+  return {
+    _nb3: {
+      s: seq,
+      ct: toBase64Url(ct),
+    },
+  };
+}
+
+export async function decryptControlV3(
+  ctx: V3SessionContext,
+  envelope: V3ControlEnvelope,
+): Promise<ControlMessage> {
+  const seq = envelope?._nb3?.s;
+  const ctB64 = envelope?._nb3?.ct;
+  if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0 || typeof ctB64 !== 'string') {
+    throw new Error('Invalid v3 control envelope');
+  }
+  if (!ctx.recvCtrlReplay.canAccept(seq)) {
+    throw new Error('Replayed or out-of-window v3 control message');
+  }
+  const iv = buildDirectionalIv(ctx.recvCtrlSalt, seq);
+  const aad = buildCtrlAad(ctx.sessionId, ctx.recvDir, seq);
+  const plain = await aesGcmDecrypt(ctx.recvCtrlKey, iv, fromBase64Url(ctB64), aad);
+  // Advance replay window ONLY after AES-GCM tag verification passes.
+  if (!ctx.recvCtrlReplay.markAccepted(seq)) {
+    throw new Error('Duplicate v3 control sequence');
+  }
+  return JSON.parse(TEXT_DECODER.decode(plain)) as ControlMessage;
+}
+
+export async function encryptChunkV3(
+  ctx: V3SessionContext,
+  transferId: string,
+  chunkIndex: number,
+  plain: Uint8Array,
+): Promise<Uint8Array> {
+  const seq = ctx.sendDataSeq.allocate();
+  const iv = buildDirectionalIv(ctx.sendDataSalt, seq);
+  const aad = buildDataAad(ctx.sessionId, ctx.sendDir, seq, transferId, chunkIndex);
+  const ct = await aesGcmEncrypt(ctx.sendDataKey, iv, plain, aad);
+  return packBinaryChunkV3(transferId, chunkIndex, seq, ct);
+}
+
+export async function decryptChunkV3(
+  ctx: V3SessionContext,
+  packet: Uint8Array,
+): Promise<{ id: string; idx: number; plain: Uint8Array }> {
+  const unpacked = unpackBinaryChunkV3(packet);
+  if (!ctx.recvDataReplay.canAccept(unpacked.seq)) {
+    throw new Error('Replayed or out-of-window v3 chunk');
+  }
+  const iv = buildDirectionalIv(ctx.recvDataSalt, unpacked.seq);
+  const aad = buildDataAad(ctx.sessionId, ctx.recvDir, unpacked.seq, unpacked.id, unpacked.idx);
+  const plain = await aesGcmDecrypt(ctx.recvDataKey, iv, unpacked.ct, aad);
+  if (!ctx.recvDataReplay.markAccepted(unpacked.seq)) {
+    throw new Error('Duplicate v3 chunk sequence');
+  }
+  return { id: unpacked.id, idx: unpacked.idx, plain };
+}
+
 

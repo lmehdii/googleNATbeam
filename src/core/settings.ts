@@ -149,37 +149,19 @@ export function persistHostRoom(roomCode: string | null): void {
 }
 
 export function loadPersistedHostIdentity(): PersistedHostIdentity | null {
+  // Security hardening (Protocol v3): never store exportable private JWKs in sessionStorage.
+  // Purge any legacy v2 entry left by earlier versions and use ephemeral in-memory keys instead.
   try {
-    const raw = sessionStorage.getItem(HOST_IDENTITY_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PersistedHostIdentity>;
-    if (
-      typeof parsed.room === 'string' &&
-      parsed.room.trim() &&
-      parsed.privJwk &&
-      typeof parsed.pubB64u === 'string' &&
-      parsed.pubB64u.trim()
-    ) {
-      return {
-        room: parsed.room.trim().toUpperCase(),
-        privJwk: parsed.privJwk,
-        pubB64u: parsed.pubB64u.trim(),
-        seq: typeof parsed.seq === 'number' && Number.isFinite(parsed.seq) ? parsed.seq : 0,
-      };
-    }
-    return null;
+    sessionStorage.removeItem(HOST_IDENTITY_KEY);
   } catch {
-    return null;
+    // Ignore sessionStorage errors
   }
+  return null;
 }
 
-export function persistHostIdentity(identity: PersistedHostIdentity | null): void {
+export function persistHostIdentity(_identity: PersistedHostIdentity | null): void {
   try {
-    if (identity) {
-      sessionStorage.setItem(HOST_IDENTITY_KEY, JSON.stringify(identity));
-    } else {
-      sessionStorage.removeItem(HOST_IDENTITY_KEY);
-    }
+    sessionStorage.removeItem(HOST_IDENTITY_KEY);
   } catch {
     // Ignore sessionStorage errors
   }

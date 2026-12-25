@@ -17,6 +17,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import com.natbeam.app.crypto.NatBeamCrypto
 import com.natbeam.app.crypto.NatBeamCrypto.toHex
+import com.natbeam.app.crypto.NatBeamProtocolV3
 import com.natbeam.app.discovery.HotspotManager
 import com.natbeam.app.discovery.LanBeaconDiscovery
 import com.natbeam.app.discovery.LanDiscoveryManager
@@ -71,6 +72,22 @@ class NatBeamViewModel(
     private val savedStateHandle: SavedStateHandle
 ) : AndroidViewModel(application) {
 
+    private class V3HandshakeState(
+        val localEcdh: KeyPair = NatBeamCrypto.generateP256KeyPair(),
+        val localNonce: ByteArray = NatBeamCrypto.randomBytes(NatBeamProtocolV3.NONCE_BYTES),
+        var role: NatBeamProtocolV3.Role? = null,
+        var remoteNonce: ByteArray? = null,
+        var remoteIdPub: ByteArray? = null,
+        var remoteEcdhPub: ByteArray? = null,
+        var remoteIsHost: Boolean = false,
+        var remoteCreatedAt: Long = 0L,
+        var remoteHasRoomKey: Boolean = false,
+        var transcriptHash: ByteArray? = null,
+        var expectedRemoteMac: ByteArray? = null,
+        var pendingCtx: NatBeamProtocolV3.V3SessionContext? = null,
+        var pendingSas: String = ""
+    )
+
     private data class PeerSession(
         val id: String,
         val transport: TransportKind,
@@ -92,6 +109,8 @@ class NatBeamViewModel(
         var lastHostSeq: Long = 0L,
         var isIpOnlyPaired: Boolean = false,
         var sessionKeyBytes: ByteArray? = null,
+        var v3Ctx: NatBeamProtocolV3.V3SessionContext? = null,
+        var hs: V3HandshakeState? = null,
         val createdAt: Long = System.currentTimeMillis(),
         var openedAt: Long = 0L,
         var name: String = "Remote device",
@@ -812,7 +831,7 @@ class NatBeamViewModel(
                 val now = System.currentTimeMillis()
                 session.openedAt = now
                 session.lastSeenAt = now
-                sendHello(session)
+                sendHsInit(session)
             },
             onClose = {
                 val current = sessions[sessionId]
@@ -821,9 +840,18 @@ class NatBeamViewModel(
             },
             onText = { raw ->
                 val session = sessions[sessionId] ?: return@attachDataChannelObserver
+                val outer = runCatching { JSONObject(raw) }.getOrNull() ?: return@attachDataChannelObserver
+                val ctx = session.v3Ctx
+                if (ctx != null) {
+                    // Strict no-downgrade: once v3Ctx is active, reject non-_nb3 envelopes.
+                    val decrypted = decryptControlV3Envelope(ctx, outer) ?: return@attachDataChannelObserver
+                    handleControlMessage(session, decrypted, usedV3 = true)
+                    return@attachDataChannelObserver
+                }
+                if (outer.has("_nb3")) return@attachDataChannelObserver
                 val decrypted = runCatching { NatBeamCrypto.decryptControlEnvelope(keyFor(session), raw) }.getOrNull()
                     ?: return@attachDataChannelObserver
-                handleControlMessage(session, decrypted)
+                handleControlMessage(session, decrypted, usedV3 = false)
             },
             onBinary = { bytes ->
                 val session = sessions[sessionId] ?: return@attachDataChannelObserver
@@ -853,13 +881,13 @@ class NatBeamViewModel(
                 )
                 sessions[sid] = session
                 socketToSessionId[socket] = sid
-                sendHello(session)
+                sendHsInit(session)
             },
-            onControl = { rawJson, socket ->
+            onControl = { rawJson, socket, usedV3 ->
                 val sid = socketToSessionId[socket] ?: return@DirectLanTransport
                 val session = sessions[sid] ?: return@DirectLanTransport
                 val json = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@DirectLanTransport
-                handleControlMessage(session, json)
+                handleControlMessage(session, json, usedV3 = usedV3)
             },
             onBinary = { bytes, socket ->
                 val sid = socketToSessionId[socket] ?: return@DirectLanTransport
@@ -928,18 +956,28 @@ class NatBeamViewModel(
             onTextMessage = { client, rawText ->
                 val sid = wsToSessionId[client.id] ?: return@LocalWebServer
                 val session = sessions[sid] ?: return@LocalWebServer
-                val trimmed = rawText.trimStart()
-                if (trimmed.isNotEmpty() && !trimmed.contains("\"_wt\"")) {
-                    val plain = runCatching { JSONObject(trimmed) }.getOrNull()
-                    if (plain?.optString("kind") == "pair:init") {
-                        handlePairInit(session, plain)
-                        return@LocalWebServer
-                    }
+                val outer = runCatching { JSONObject(rawText) }.getOrNull() ?: return@LocalWebServer
+                val ctx = session.v3Ctx
+                if (ctx != null) {
+                    // Strict no-downgrade: once v3Ctx is active, only _nb3 envelopes are accepted.
+                    val decrypted = decryptControlV3Envelope(ctx, outer) ?: return@LocalWebServer
+                    handleControlMessage(session, decrypted, usedV3 = true)
                     return@LocalWebServer
                 }
-                val json = runCatching { NatBeamCrypto.decryptControlEnvelope(keyFor(session), rawText) }.getOrNull()
-                    ?: return@LocalWebServer
-                handleControlMessage(session, json)
+                if (outer.has("_wt")) {
+                    val json = runCatching { NatBeamCrypto.decryptControlEnvelope(keyFor(session), rawText) }.getOrNull()
+                        ?: return@LocalWebServer
+                    handleControlMessage(session, json, usedV3 = false)
+                    return@LocalWebServer
+                }
+                // IP+port-only Hotspot pairing uses mutual P-256 signatures + HMAC confirmation (no pre-shared room key).
+                val kind = outer.optString("kind", "")
+                if (kind == "hs:init" && !outer.optBoolean("hasRoomKey", true)) {
+                    session.isIpOnlyPaired = true
+                    handleControlMessage(session, outer, usedV3 = false)
+                } else if (kind == "hs:confirm" && session.isIpOnlyPaired) {
+                    handleControlMessage(session, outer, usedV3 = false)
+                }
             },
             onBinaryMessage = { client, bytes ->
                 val sid = wsToSessionId[client.id] ?: return@LocalWebServer
@@ -1217,51 +1255,6 @@ class NatBeamViewModel(
 
     // --- Control Messaging, Identity Auth & Admission Gate ---
 
-    private fun handlePairInit(session: PeerSession, json: JSONObject) {
-        val clientIdPub = json.optString("idPub", "")
-        val clientEcdhPub = json.optString("ecdhPub", "")
-        if (clientIdPub.isBlank() || clientEcdhPub.isBlank()) return
-        val validClientKeys = runCatching {
-            NatBeamCrypto.decodeUncompressedP256PublicKeyB64u(clientIdPub)
-            NatBeamCrypto.decodeUncompressedP256PublicKeyB64u(clientEcdhPub)
-        }.isSuccess
-        if (!validClientKeys) return
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val hostEcdh = NatBeamCrypto.generateP256KeyPair()
-            val hostEcdhPub = NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(hostEcdh.public)
-            val sharedX32 = runCatching { NatBeamCrypto.ecdhSharedX32(hostEcdh.private, clientEcdhPub) }.getOrNull()
-                ?: return@launch
-            val sessionKey = NatBeamCrypto.derivePairSessionKey(roomCode, sharedX32, hostEcdhPub, clientEcdhPub)
-            val issuedAt = System.currentTimeMillis()
-            val ackPayload = NatBeamProtocol.canonicalPairAckPayload(
-                roomCode = roomCode,
-                hostPub = identityPubB64u,
-                hostEcdhPub = hostEcdhPub,
-                clientIdPub = clientIdPub,
-                clientEcdhPub = clientEcdhPub,
-                issuedAt = issuedAt
-            )
-            val sig = NatBeamCrypto.signP256B64u(identityKeyPair.private, ackPayload)
-            session.isIpOnlyPaired = true
-            session.sessionKeyBytes = sessionKey
-            session.pub = clientIdPub
-            session.lastSeenAt = System.currentTimeMillis()
-            session.sasWords = NatBeamCrypto.computePairwiseSasWords(roomCode, identityPubB64u, clientIdPub).joinToString("-")
-
-            val ack = JSONObject()
-                .put("kind", "pair:ack")
-                .put("room", roomCode)
-                .put("hostPub", identityPubB64u)
-                .put("hostEcdhPub", hostEcdhPub)
-                .put("clientIdPub", clientIdPub)
-                .put("clientEcdhPub", clientEcdhPub)
-                .put("issuedAt", issuedAt)
-                .put("sig", sig)
-            session.wsClient?.sendText(ack.toString())
-        }
-    }
-
     private fun buildSignedHostMessage(kind: String, targetInstanceId: String): JSONObject {
         val seq = hostSeq.incrementAndGet()
         persistHostSeq()
@@ -1292,21 +1285,65 @@ class NatBeamViewModel(
         return msg
     }
 
+    private fun transportName(kind: TransportKind): String = when (kind) {
+        TransportKind.WEBRTC -> "webrtc"
+        TransportKind.DIRECT_LAN -> "lan_tcp"
+        TransportKind.HOTSPOT_WS -> "hotspot_ws"
+    }
+
+    private fun encryptControlV3Envelope(ctx: NatBeamProtocolV3.V3SessionContext, payload: JSONObject): String {
+        val seq = ctx.sendCtrlSeq.allocate()
+        val iv = NatBeamProtocolV3.buildDirectionalIv(ctx.sendCtrlSalt, seq)
+        val aad = NatBeamProtocolV3.buildCtrlAad(ctx.sessionId, ctx.sendDir, seq)
+        val ct = NatBeamCrypto.encryptAesGcm(ctx.sendCtrlKey, iv, payload.toString().toByteArray(Charsets.UTF_8), aad)
+        val inner = JSONObject()
+            .put("s", seq)
+            .put("ct", NatBeamCrypto.encodeBase64Url(ct))
+        return JSONObject().put("_nb3", inner).toString()
+    }
+
+    private fun decryptControlV3Envelope(ctx: NatBeamProtocolV3.V3SessionContext, outer: JSONObject): JSONObject? {
+        val nb3 = outer.optJSONObject("_nb3") ?: return null
+        val seq = nb3.optLong("s", -1L)
+        val ctB64 = nb3.optString("ct", "")
+        if (seq < 0L || ctB64.isEmpty() || !ctx.recvCtrlReplay.canAccept(seq)) return null
+        val iv = NatBeamProtocolV3.buildDirectionalIv(ctx.recvCtrlSalt, seq)
+        val aad = NatBeamProtocolV3.buildCtrlAad(ctx.sessionId, ctx.recvDir, seq)
+        val plain = runCatching {
+            NatBeamCrypto.decryptAesGcm(ctx.recvCtrlKey, iv, NatBeamCrypto.decodeBase64Url(ctB64), aad)
+        }.getOrNull() ?: return null
+        if (!ctx.recvCtrlReplay.markAccepted(seq)) return null
+        return runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull()
+    }
+
     private fun sendControlBlocking(session: PeerSession, payload: JSONObject): Boolean {
         return runCatching {
+            val ctx = session.v3Ctx
             when (session.transport) {
                 TransportKind.DIRECT_LAN -> {
                     val sock = session.socket ?: return@runCatching false
-                    lanTransport?.sendFrame(sock, DirectLanTransport.TYPE_CONTROL, payload.toString().toByteArray(Charsets.UTF_8)) == true
+                    lanTransport?.sendFrame(
+                        sock,
+                        if (ctx != null) DirectLanTransport.TYPE_V3_CONTROL else DirectLanTransport.TYPE_CONTROL,
+                        payload.toString().toByteArray(Charsets.UTF_8)
+                    ) == true
                 }
                 TransportKind.HOTSPOT_WS -> {
                     val ws = session.wsClient ?: return@runCatching false
-                    val env = NatBeamCrypto.encryptControlEnvelope(keyFor(session), payload)
+                    val env = when {
+                        ctx != null -> encryptControlV3Envelope(ctx, payload)
+                        session.isIpOnlyPaired -> payload.toString()
+                        else -> NatBeamCrypto.encryptControlEnvelope(keyFor(session), payload)
+                    }
                     ws.sendText(env)
                 }
                 TransportKind.WEBRTC -> {
                     val dc = session.dc ?: return@runCatching false
-                    val env = NatBeamCrypto.encryptControlEnvelope(keyFor(session), payload)
+                    val env = if (ctx != null) {
+                        encryptControlV3Envelope(ctx, payload)
+                    } else {
+                        NatBeamCrypto.encryptControlEnvelope(keyFor(session), payload)
+                    }
                     rtcManager.sendText(dc, env)
                 }
             }
@@ -1320,24 +1357,379 @@ class NatBeamViewModel(
         return true
     }
 
-    private fun sendHello(session: PeerSession) {
-        val hello = JSONObject()
-            .put("kind", "hello")
+    private fun sendHsInit(session: PeerSession) {
+        val hs = V3HandshakeState()
+        session.hs = hs
+        val init = JSONObject()
+            .put("kind", "hs:init")
+            .put("v", NatBeamProtocolV3.PROTOCOL_VERSION)
+            .put("suite", NatBeamProtocolV3.SUITE)
+            .put("room", roomCode)
             .put("instanceId", instanceId)
+            .put("idPub", identityPubB64u)
+            .put("ecdhPub", NatBeamCrypto.encodeUncompressedP256PublicKeyB64u(hs.localEcdh.public))
+            .put("nonce", NatBeamCrypto.encodeBase64Url(hs.localNonce))
+            .put("isHost", isHostRole)
+            .put("createdAt", createdAt)
+            .put("hasRoomKey", roomKeyBytes.size == 32)
             .put("name", _uiState.value.settings.deviceName)
             .put("deviceType", "mobile")
             .put("os", "Android ${Build.VERSION.RELEASE}")
             .put("browser", "NATBeam Android")
-            .put("isHost", isHostRole)
-            .put("createdAt", createdAt)
-            .put("pub", identityPubB64u)
-        sendControl(session, hello)
+        sendControl(session, init)
     }
 
-    private fun handleControlMessage(session: PeerSession, json: JSONObject) {
+    private fun finalizeV3Identity(
+        session: PeerSession,
+        remoteInst: String,
+        remotePub: String,
+        remoteIsHost: Boolean,
+        remoteCreatedAt: Long,
+        name: String,
+        deviceType: String,
+        os: String,
+        browser: String,
+        sasDisplay: String
+    ) {
+        session.verified = true
+        session.instanceId = remoteInst
+        session.pub = remotePub
+        session.name = name.take(40)
+        session.deviceType = deviceType
+        session.os = os
+        session.browser = browser
+        session.remoteIsHost = remoteIsHost
+        session.remoteCreatedAt = remoteCreatedAt
+        session.sasWords = sasDisplay
+
+        if (!isHostRole && !session.remoteIsHost) {
+            closeSession(session.id)
+            return
+        }
+        if (!isHostRole && session.remoteIsHost) {
+            if (pinnedHostPub != null && session.pub != pinnedHostPub) {
+                closeSession(session.id)
+                return
+            }
+            if (pinnedHostFp != null && NatBeamCrypto.computeHostFingerprintB64u(session.pub) != pinnedHostFp) {
+                closeSession(session.id)
+                return
+            }
+        }
+        if (!deduplicatePeer(session)) return
+
+        if (isHostRole && session.remoteIsHost) {
+            val selfWins = NatBeamProtocol.resolveHostWins(
+                selfIsHost = true,
+                selfCreatedAt = createdAt,
+                selfInstanceId = instanceId,
+                remoteIsHost = true,
+                remoteCreatedAt = session.remoteCreatedAt,
+                remoteInstanceId = session.instanceId
+            )
+            if (!selfWins) {
+                isHostRole = false
+                pinnedHostPub = session.pub
+                pinnedHostFp = NatBeamCrypto.computeHostFingerprintB64u(session.pub)
+                _uiState.update { it.copy(isHost = false) }
+            }
+        }
+
+        if (isHostRole && _uiState.value.settings.autoAccept && !session.isIpOnlyPaired) {
+            acceptPeer(session.id)
+        } else {
+            publishPeers()
+        }
+    }
+
+    private fun handleV3HandshakeMessage(session: PeerSession, kind: String, json: JSONObject) {
+        if (session.v3Ctx != null) return
+        when (kind) {
+            "hs:error" -> {
+                closeSession(session.id)
+            }
+            "hs:init" -> {
+                if (json.optInt("v", 0) != NatBeamProtocolV3.PROTOCOL_VERSION ||
+                    json.optString("suite", "") != NatBeamProtocolV3.SUITE
+                ) {
+                    closeSession(session.id)
+                    return
+                }
+                val isIpOnlyHotspot = session.transport == TransportKind.HOTSPOT_WS && session.isIpOnlyPaired
+                val msgRoom = if (isIpOnlyHotspot) roomCode else NatBeamProtocol.normalizeRoomCode(json.optString("room", ""))
+                val hasRk = json.optBoolean("hasRoomKey", false) && !isIpOnlyHotspot
+                if (msgRoom != roomCode || (!isIpOnlyHotspot && !hasRk)) {
+                    closeSession(session.id)
+                    return
+                }
+                val remoteInst = json.optString("instanceId", "").trim()
+                if (remoteInst.isEmpty() || remoteInst == instanceId) {
+                    closeSession(session.id)
+                    return
+                }
+                val remoteIdPub = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("idPub", "")) }.getOrNull()
+                val remoteEcdhPub = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("ecdhPub", "")) }.getOrNull()
+                val remoteNonce = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("nonce", "")) }.getOrNull()
+                if (remoteIdPub == null || remoteEcdhPub == null || remoteNonce == null ||
+                    !NatBeamProtocolV3.validateUncompressedP256Point(remoteIdPub) ||
+                    !NatBeamProtocolV3.validateUncompressedP256Point(remoteEcdhPub) ||
+                    remoteNonce.size != NatBeamProtocolV3.NONCE_BYTES
+                ) {
+                    closeSession(session.id)
+                    return
+                }
+                val hs = session.hs ?: V3HandshakeState().also { session.hs = it }
+                hs.remoteNonce = remoteNonce
+                hs.remoteIdPub = remoteIdPub
+                hs.remoteEcdhPub = remoteEcdhPub
+                hs.remoteIsHost = json.optBoolean("isHost", false)
+                hs.remoteCreatedAt = json.optLong("createdAt", System.currentTimeMillis())
+                hs.remoteHasRoomKey = hasRk
+                session.instanceId = remoteInst
+                session.name = json.optString("name", "Remote device").take(40)
+                session.deviceType = json.optString("deviceType", "desktop")
+                session.os = json.optString("os", "")
+                session.browser = json.optString("browser", "")
+
+                val myRole = if (isIpOnlyHotspot) {
+                    NatBeamProtocolV3.Role.RESPONDER
+                } else {
+                    NatBeamProtocolV3.compareRoleOrder(instanceId, remoteInst)
+                }
+                hs.role = myRole
+
+                if (myRole == NatBeamProtocolV3.Role.RESPONDER) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val sid = NatBeamProtocolV3.computeSessionId(roomCode, remoteNonce, hs.localNonce)
+                        val localEcdhRaw = NatBeamCrypto.encodeUncompressedP256PublicKey(hs.localEcdh.public)
+                        val localIdRaw = NatBeamCrypto.encodeUncompressedP256PublicKey(identityKeyPair.public)
+                        val tHash = NatBeamProtocolV3.computeTranscriptHash(
+                            NatBeamProtocolV3.TranscriptInput(
+                                roomCode = roomCode,
+                                sessionId = sid,
+                                transport = transportName(session.transport),
+                                initiatorInstanceId = remoteInst,
+                                responderInstanceId = instanceId,
+                                initiatorIdPub = remoteIdPub,
+                                responderIdPub = localIdRaw,
+                                initiatorEcdhPub = remoteEcdhPub,
+                                responderEcdhPub = localEcdhRaw,
+                                initiatorNonce = remoteNonce,
+                                responderNonce = hs.localNonce,
+                                initiatorIsHost = hs.remoteIsHost,
+                                responderIsHost = isHostRole,
+                                hasRoomKey = hasRk
+                            )
+                        )
+                        val sharedX = runCatching {
+                            NatBeamCrypto.ecdhSharedX32(hs.localEcdh.private, NatBeamCrypto.encodeBase64Url(remoteEcdhPub))
+                        }.getOrNull() ?: run { closeSession(session.id); return@launch }
+                        val sch = NatBeamProtocolV3.deriveSessionKeySchedule(sharedX, tHash, if (hasRk) roomKeyBytes else null)
+                        val sas = NatBeamProtocolV3.deriveSasV3(sch.sasSecret, tHash)
+                        val respMac = NatBeamProtocolV3.computeKeyConfirmMac(NatBeamProtocolV3.Role.RESPONDER, sch.confirmRespKey, tHash)
+                        val expectedInitMac = NatBeamProtocolV3.computeKeyConfirmMac(NatBeamProtocolV3.Role.INITIATOR, sch.confirmInitKey, tHash)
+                        val respSig = NatBeamCrypto.signP256B64u(
+                            identityKeyPair.private,
+                            NatBeamProtocolV3.buildSignaturePayload(NatBeamProtocolV3.Role.RESPONDER, tHash)
+                        )
+                        val pendingCtx = NatBeamProtocolV3.V3SessionContext(NatBeamProtocolV3.Role.RESPONDER, sid, sch)
+                        sch.zeroAll()
+
+                        hs.transcriptHash = tHash
+                        hs.expectedRemoteMac = expectedInitMac
+                        hs.pendingCtx = pendingCtx
+                        hs.pendingSas = sas.display
+
+                        val resp = JSONObject()
+                            .put("kind", "hs:resp")
+                            .put("v", NatBeamProtocolV3.PROTOCOL_VERSION)
+                            .put("suite", NatBeamProtocolV3.SUITE)
+                            .put("room", roomCode)
+                            .put("instanceId", instanceId)
+                            .put("idPub", identityPubB64u)
+                            .put("ecdhPub", NatBeamCrypto.encodeBase64Url(localEcdhRaw))
+                            .put("nonce", NatBeamCrypto.encodeBase64Url(hs.localNonce))
+                            .put("isHost", isHostRole)
+                            .put("createdAt", createdAt)
+                            .put("hasRoomKey", hasRk)
+                            .put("sig", respSig)
+                            .put("mac", NatBeamCrypto.encodeBase64Url(respMac))
+                            .put("name", _uiState.value.settings.deviceName)
+                            .put("deviceType", "mobile")
+                            .put("os", "Android ${Build.VERSION.RELEASE}")
+                            .put("browser", "NATBeam Android")
+                        sendControlBlocking(session, resp)
+                    }
+                }
+            }
+            "hs:resp" -> {
+                val hs = session.hs ?: run { closeSession(session.id); return }
+                if (hs.role != NatBeamProtocolV3.Role.INITIATOR ||
+                    json.optInt("v", 0) != NatBeamProtocolV3.PROTOCOL_VERSION ||
+                    json.optString("suite", "") != NatBeamProtocolV3.SUITE ||
+                    NatBeamProtocol.normalizeRoomCode(json.optString("room", "")) != roomCode ||
+                    !json.optBoolean("hasRoomKey", false)
+                ) {
+                    closeSession(session.id)
+                    return
+                }
+                val remoteInst = json.optString("instanceId", "").trim()
+                val remoteIdPub = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("idPub", "")) }.getOrNull()
+                val remoteEcdhPub = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("ecdhPub", "")) }.getOrNull()
+                val remoteNonce = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("nonce", "")) }.getOrNull()
+                val remoteSig = json.optString("sig", "")
+                val remoteMac = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("mac", "")) }.getOrNull()
+                if (remoteInst != session.instanceId ||
+                    remoteIdPub == null || remoteEcdhPub == null || remoteNonce == null || remoteMac == null ||
+                    !NatBeamProtocolV3.validateUncompressedP256Point(remoteIdPub) ||
+                    !NatBeamProtocolV3.validateUncompressedP256Point(remoteEcdhPub) ||
+                    remoteNonce.size != NatBeamProtocolV3.NONCE_BYTES
+                ) {
+                    closeSession(session.id)
+                    return
+                }
+                viewModelScope.launch(Dispatchers.IO) {
+                    val sid = NatBeamProtocolV3.computeSessionId(roomCode, hs.localNonce, remoteNonce)
+                    val localEcdhRaw = NatBeamCrypto.encodeUncompressedP256PublicKey(hs.localEcdh.public)
+                    val localIdRaw = NatBeamCrypto.encodeUncompressedP256PublicKey(identityKeyPair.public)
+                    val remoteIsHost = json.optBoolean("isHost", false)
+                    val tHash = NatBeamProtocolV3.computeTranscriptHash(
+                        NatBeamProtocolV3.TranscriptInput(
+                            roomCode = roomCode,
+                            sessionId = sid,
+                            transport = transportName(session.transport),
+                            initiatorInstanceId = instanceId,
+                            responderInstanceId = remoteInst,
+                            initiatorIdPub = localIdRaw,
+                            responderIdPub = remoteIdPub,
+                            initiatorEcdhPub = localEcdhRaw,
+                            responderEcdhPub = remoteEcdhPub,
+                            initiatorNonce = hs.localNonce,
+                            responderNonce = remoteNonce,
+                            initiatorIsHost = isHostRole,
+                            responderIsHost = remoteIsHost,
+                            hasRoomKey = true
+                        )
+                    )
+                    val remotePubB64u = NatBeamCrypto.encodeBase64Url(remoteIdPub)
+                    val sigOk = NatBeamCrypto.verifyP256B64u(
+                        remotePubB64u,
+                        NatBeamProtocolV3.buildSignaturePayload(NatBeamProtocolV3.Role.RESPONDER, tHash),
+                        remoteSig
+                    )
+                    if (!sigOk) { closeSession(session.id); return@launch }
+
+                    val sharedX = runCatching {
+                        NatBeamCrypto.ecdhSharedX32(hs.localEcdh.private, NatBeamCrypto.encodeBase64Url(remoteEcdhPub))
+                    }.getOrNull() ?: run { closeSession(session.id); return@launch }
+                    val sch = NatBeamProtocolV3.deriveSessionKeySchedule(sharedX, tHash, roomKeyBytes)
+                    val expectedRespMac = NatBeamProtocolV3.computeKeyConfirmMac(NatBeamProtocolV3.Role.RESPONDER, sch.confirmRespKey, tHash)
+                    if (!NatBeamProtocolV3.constantTimeEquals(remoteMac, expectedRespMac)) {
+                        sch.zeroAll()
+                        closeSession(session.id)
+                        return@launch
+                    }
+                    val initMac = NatBeamProtocolV3.computeKeyConfirmMac(NatBeamProtocolV3.Role.INITIATOR, sch.confirmInitKey, tHash)
+                    val initSig = NatBeamCrypto.signP256B64u(
+                        identityKeyPair.private,
+                        NatBeamProtocolV3.buildSignaturePayload(NatBeamProtocolV3.Role.INITIATOR, tHash)
+                    )
+                    val sas = NatBeamProtocolV3.deriveSasV3(sch.sasSecret, tHash)
+                    val ctx = NatBeamProtocolV3.V3SessionContext(NatBeamProtocolV3.Role.INITIATOR, sid, sch)
+                    sch.zeroAll()
+
+                    val confirm = JSONObject()
+                        .put("kind", "hs:confirm")
+                        .put("v", NatBeamProtocolV3.PROTOCOL_VERSION)
+                        .put("sig", initSig)
+                        .put("mac", NatBeamCrypto.encodeBase64Url(initMac))
+                    // Send hs:confirm under the handshake wrapper strictly BEFORE activating V3SessionContext.
+                    sendControlBlocking(session, confirm)
+
+                    session.v3Ctx = ctx
+                    session.hs = null
+                    session.socket?.let { lanTransport?.setSessionContext(it, ctx) }
+                    finalizeV3Identity(
+                        session = session,
+                        remoteInst = remoteInst,
+                        remotePub = remotePubB64u,
+                        remoteIsHost = remoteIsHost,
+                        remoteCreatedAt = json.optLong("createdAt", System.currentTimeMillis()),
+                        name = json.optString("name", "Remote device"),
+                        deviceType = json.optString("deviceType", "desktop"),
+                        os = json.optString("os", ""),
+                        browser = json.optString("browser", ""),
+                        sasDisplay = sas.display
+                    )
+                }
+            }
+            "hs:confirm" -> {
+                val hs = session.hs ?: run { closeSession(session.id); return }
+                val pendingCtx = hs.pendingCtx ?: run { closeSession(session.id); return }
+                val tHash = hs.transcriptHash ?: run { closeSession(session.id); return }
+                val remoteIdPub = hs.remoteIdPub ?: run { closeSession(session.id); return }
+                val expectedMac = hs.expectedRemoteMac ?: run { closeSession(session.id); return }
+                val remoteSig = json.optString("sig", "")
+                val remoteMac = runCatching { NatBeamCrypto.decodeBase64Url(json.optString("mac", "")) }.getOrNull()
+                if (hs.role != NatBeamProtocolV3.Role.RESPONDER ||
+                    json.optInt("v", 0) != NatBeamProtocolV3.PROTOCOL_VERSION ||
+                    remoteMac == null
+                ) {
+                    pendingCtx.zero()
+                    closeSession(session.id)
+                    return
+                }
+                val remotePubB64u = NatBeamCrypto.encodeBase64Url(remoteIdPub)
+                val sigOk = NatBeamCrypto.verifyP256B64u(
+                    remotePubB64u,
+                    NatBeamProtocolV3.buildSignaturePayload(NatBeamProtocolV3.Role.INITIATOR, tHash),
+                    remoteSig
+                )
+                val macOk = NatBeamProtocolV3.constantTimeEquals(remoteMac, expectedMac)
+                if (!sigOk || !macOk) {
+                    pendingCtx.zero()
+                    closeSession(session.id)
+                    return
+                }
+                session.v3Ctx = pendingCtx
+                session.hs = null
+                session.socket?.let { lanTransport?.setSessionContext(it, pendingCtx) }
+                finalizeV3Identity(
+                    session = session,
+                    remoteInst = session.instanceId,
+                    remotePub = remotePubB64u,
+                    remoteIsHost = hs.remoteIsHost,
+                    remoteCreatedAt = hs.remoteCreatedAt,
+                    name = session.name,
+                    deviceType = session.deviceType,
+                    os = session.os,
+                    browser = session.browser,
+                    sasDisplay = hs.pendingSas
+                )
+            }
+        }
+    }
+
+    private fun handleControlMessage(session: PeerSession, json: JSONObject, usedV3: Boolean) {
         if (sessionClosed) return
         val kind = json.optString("kind", "")
         if (kind.isBlank()) return
+        if (kind == "hs:init" || kind == "hs:resp" || kind == "hs:confirm" || kind == "hs:error") {
+            if (!usedV3) handleV3HandshakeMessage(session, kind, json)
+            return
+        }
+        if (kind == "hello" && !usedV3) {
+            sendControl(
+                session,
+                JSONObject()
+                    .put("kind", "hs:error")
+                    .put("v", NatBeamProtocolV3.PROTOCOL_VERSION)
+                    .put("reason", "Protocol v3 required — update this device.")
+            )
+            return
+        }
+        // Strict no-downgrade: every post-handshake control message MUST arrive over Protocol v3.
+        if (!usedV3 || session.v3Ctx == null) return
         if (!NatBeamProtocol.canProcessControl(session.verified, session.approved, kind)) return
 
         session.lastSeenAt = System.currentTimeMillis()
@@ -1877,13 +2269,14 @@ class NatBeamViewModel(
         batch: List<Pair<Long, ByteArray>>,
         cancelled: AtomicBoolean
     ): Long = coroutineScope {
-        val peerKey = keyFor(peer)
+        val ctx = peer.v3Ctx ?: throw IllegalStateException("Protocol v3 session not active")
         val encrypted = batch.map { (idx, plain) ->
             async(Dispatchers.Default) {
-                val iv = NatBeamCrypto.randomIv()
-                val aad = NatBeamProtocol.chunkAadBytes(xferId, idx)
-                val ct = NatBeamCrypto.encryptAesGcm(peerKey, iv, plain, aad)
-                Triple(idx, plain.size.toLong(), NatBeamProtocol.packChunk(xferId, idx, iv, ct))
+                val seq = ctx.sendDataSeq.allocate()
+                val iv = NatBeamProtocolV3.buildDirectionalIv(ctx.sendDataSalt, seq)
+                val aad = NatBeamProtocolV3.buildDataAad(ctx.sessionId, ctx.sendDir, seq, xferId, idx.toInt())
+                val ct = NatBeamCrypto.encryptAesGcm(ctx.sendDataKey, iv, plain, aad)
+                Triple(idx, plain.size.toLong(), NatBeamProtocolV3.packBinaryChunkV3(xferId, idx.toInt(), seq, ct))
             }
         }.awaitAll().sortedBy { it.first }
 
@@ -1973,17 +2366,23 @@ class NatBeamViewModel(
         val idx: Long
         val plain: ByteArray
         if (isPlainLan) {
+            // DirectLanTransport has already decrypted & replay-checked TYPE_V3_BINARY using V3SessionContext.
             val unpacked = runCatching { NatBeamProtocol.unpackPlainLanChunk(bytes) }.getOrNull() ?: return
             id = unpacked.id
             idx = unpacked.index
             plain = unpacked.data
         } else {
-            val unpacked = runCatching { NatBeamProtocol.unpackChunk(bytes) }.getOrNull() ?: return
+            val ctx = session.v3Ctx ?: return
+            if (bytes.isEmpty() || bytes[0] != NatBeamProtocolV3.FRAME_MAGIC) return
+            val unpacked = runCatching { NatBeamProtocolV3.unpackBinaryChunkV3(bytes) }.getOrNull() ?: return
+            if (!ctx.recvDataReplay.canAccept(unpacked.seq)) return
             id = unpacked.id
-            idx = unpacked.index
-            val aad = NatBeamProtocol.chunkAadBytes(id, idx)
-            plain = runCatching { NatBeamCrypto.decryptAesGcm(keyFor(session), unpacked.iv, unpacked.ct, aad) }.getOrNull()
+            idx = unpacked.idx.toLong()
+            val iv = NatBeamProtocolV3.buildDirectionalIv(ctx.recvDataSalt, unpacked.seq)
+            val aad = NatBeamProtocolV3.buildDataAad(ctx.sessionId, ctx.recvDir, unpacked.seq, id, unpacked.idx)
+            plain = runCatching { NatBeamCrypto.decryptAesGcm(ctx.recvDataKey, iv, unpacked.ct, aad) }.getOrNull()
                 ?: return
+            if (!ctx.recvDataReplay.markAccepted(unpacked.seq)) return
         }
 
         val recv = activeReceives[id]
@@ -2339,6 +2738,12 @@ class NatBeamViewModel(
 
     private fun closeSession(sessionId: String) {
         val session = sessions.remove(sessionId) ?: return
+        session.v3Ctx?.zero()
+        session.v3Ctx = null
+        session.hs?.pendingCtx?.zero()
+        session.hs = null
+        session.sessionKeyBytes?.fill(0)
+        session.sessionKeyBytes = null
         publishPeers()
         // Close sockets and WebRTC handles off the native signaling callback thread to prevent deadlocks.
         viewModelScope.launch(Dispatchers.IO) {

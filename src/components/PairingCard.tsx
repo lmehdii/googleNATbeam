@@ -5,6 +5,7 @@ import { parseInviteInput } from '../core/protocol';
 interface PairingCardProps {
   room: string;
   sasWords: string[];
+  sasCode?: string;
   isHost: boolean;
   onCopyLink: () => Promise<boolean>;
   onCopyRoomCode: () => Promise<boolean>;
@@ -17,6 +18,7 @@ interface PairingCardProps {
 export const PairingCard: React.FC<PairingCardProps> = ({
   room,
   sasWords,
+  sasCode,
   isHost,
   onCopyLink,
   onCopyRoomCode,
@@ -64,11 +66,9 @@ export const PairingCard: React.FC<PairingCardProps> = ({
     onJoinRoom(parsed.room, parsed.key, parsed.hostPub || parsed.hostFp);
   };
 
-  const sasLabel = sasWords.length >= 4
-    ? `${sasWords[0]}-${sasWords[1]}-${sasWords[2]}-${sasWords[3]}`
-    : sasWords.length >= 2
-      ? sasWords.join('-')
-      : 'waiting for peer';
+  const sasLabel = sasWords.length > 0
+    ? `${sasWords.join(' · ')}${sasCode ? ` [${sasCode}]` : ''}`
+    : 'waiting for peer';
 
   return (
     <section
@@ -76,7 +76,7 @@ export const PairingCard: React.FC<PairingCardProps> = ({
       className="rounded-2xl border border-line bg-surface p-5 sm:p-6"
     >
       <div className="mb-3 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-ink-tertiary">
-        <span className="font-semibold text-ink-secondary">AES-256-GCM</span>
+        <span className="font-semibold text-ink-secondary">Protocol v3 · AES-256-GCM</span>
         <span className="inline-flex items-center gap-2.5 font-mono tabular-nums text-ink-secondary">
           <span aria-hidden="true" className="text-ink-tertiary">·</span>
           <span>Verify: {sasLabel}</span>

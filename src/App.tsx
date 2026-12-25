@@ -134,11 +134,9 @@ export default function App() {
 
   const handleShowPairQr = useCallback(() => {
     if (!snap || !inviteUrl) return;
-    const sas = snap.sasWords.length >= 4
-      ? `Verify: ${snap.sasWords[0]}-${snap.sasWords[1]}-${snap.sasWords[2]}-${snap.sasWords[3]}`
-      : snap.sasWords.length >= 2
-        ? `Verify: ${snap.sasWords.join('-')}`
-        : '';
+    const sas = snap.sasWords.length > 0
+      ? `Verify: ${snap.sasWords.join(' · ')}${snap.sasCode ? ` [${snap.sasCode}]` : ''}`
+      : '';
     setQrState({
       open: true,
       title: 'Scan to join',
@@ -392,6 +390,7 @@ export default function App() {
             <PairingCard
               room={snap.room}
               sasWords={snap.sasWords}
+              sasCode={snap.sasCode}
               isHost={snap.isHost}
               onCopyLink={handleCopyLink}
               onCopyRoomCode={handleCopyRoomCode}
