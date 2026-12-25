@@ -157,8 +157,8 @@ fun NatBeamScreen(
     var showScanner by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
 
-    val approvedCount = state.peers.count { it.verified && it.securityReady && it.admission == PeerAdmission.APPROVED }
-    val hasPendingGuest = state.peers.any { it.verified && it.securityReady && it.admission == PeerAdmission.PENDING }
+    val approvedCount = state.peers.count { it.verified && it.admission == PeerAdmission.APPROVED }
+    val hasPendingGuest = state.peers.any { it.verified && it.admission == PeerAdmission.PENDING }
     val canSend = approvedCount > 0 && state.blockedReason.isEmpty()
 
     Scaffold(
@@ -1264,9 +1264,7 @@ private fun PeersCard(
     onKickPeer: (String) -> Unit,
     onDisconnectPeer: (String) -> Unit
 ) {
-    val readyPeers = peers.filter { it.verified && it.securityReady }
-    val handshakingCount = peers.size - readyPeers.size
-    val approvedCount = readyPeers.count { it.admission == PeerAdmission.APPROVED }
+    val approvedCount = peers.count { it.verified && it.admission == PeerAdmission.APPROVED }
     NatBeamCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -1283,19 +1281,19 @@ private fun PeersCard(
         }
         Spacer(Modifier.height(10.dp))
 
-        if (readyPeers.isEmpty()) {
+        if (peers.isEmpty()) {
             Text(
-                text = when {
-                    blockedReason.isNotEmpty() -> "Disconnected from this room."
-                    handshakingCount > 0 -> "Verifying peer identity and secure session…"
-                    else -> "No verified peer connected yet. Verified devices appear after cryptographic handshake."
+                text = if (blockedReason.isNotEmpty()) {
+                    "Disconnected from this room."
+                } else {
+                    "No verified peer connected yet. Verified devices appear after cryptographic handshake."
                 },
                 fontSize = 12.sp,
                 color = NatBeamColors.InkSubtle,
                 lineHeight = 18.sp
             )
         } else {
-            readyPeers.forEachIndexed { idx, peer ->
+            peers.forEachIndexed { idx, peer ->
                 if (idx > 0) HorizontalDivider(color = NatBeamColors.LineBorder, modifier = Modifier.padding(vertical = 10.dp))
                 when {
                     peer.admission == PeerAdmission.PENDING && isHost -> {
@@ -1319,21 +1317,11 @@ private fun PeersCard(
                                     Text("Pending", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = NatBeamColors.WarnAmber)
                                 }
                                 Spacer(Modifier.height(4.dp))
-                                if (peer.isIpOnlyPaired) {
-                                    Text(
-                                        "IP-only pairing · compare the verification words on both screens before accepting:",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = NatBeamColors.WarnAmber
-                                    )
-                                    Spacer(Modifier.height(4.dp))
-                                }
                                 Text(
-                                    "Verify: ${peer.sasWords.ifBlank { "—" }}${if (peer.isIpOnlyPaired) "" else " · approve to enable files and clipboard."}",
-                                    fontSize = if (peer.isIpOnlyPaired) 13.sp else 12.sp,
-                                    fontWeight = if (peer.isIpOnlyPaired) FontWeight.Bold else FontWeight.Normal,
+                                    "Verify: ${peer.sasWords.ifBlank { "—" }} · approve to enable files and clipboard.",
+                                    fontSize = 12.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = if (peer.isIpOnlyPaired) NatBeamColors.InkDark else NatBeamColors.InkSecondary
+                                    color = NatBeamColors.InkSecondary
                                 )
                                 Spacer(Modifier.height(12.dp))
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

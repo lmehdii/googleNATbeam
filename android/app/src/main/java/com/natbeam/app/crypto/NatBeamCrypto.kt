@@ -2,9 +2,6 @@ package com.natbeam.app.crypto
 
 import org.json.JSONObject
 import java.math.BigInteger
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.io.ByteArrayOutputStream
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -20,7 +17,6 @@ import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
 import java.util.Base64
-import java.util.TreeSet
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
@@ -211,202 +207,6 @@ object NatBeamCrypto {
         return ka.generateSecret()
     }
 
-
-    class NonceSequence {
-        private val prefix = randomBytes(4)
-        private var nextValue = 0L
-
-        @Synchronized
-        fun next(): ByteArray {
-            check(nextValue >= 0L && nextValue < Long.MAX_VALUE) { "Session nonce sequence exhausted; reconnect required" }
-            val value = nextValue++
-            return ByteArray(12).also { out ->
-                System.arraycopy(prefix, 0, out, 0, 4)
-                for (i in 0 until 8) out[4 + i] = (value ushr (56 - 8 * i)).toByte()
-            }
-        }
-    }
-
-    class ReplayWindow(private val windowSize: Long = 128L) {
-        private var prefix: ByteArray? = null
-        private var highest = -1L
-        private val seen = TreeSet<Long>()
-
-        init { require(windowSize in 1L..1024L) }
-
-        /** Call only after authenticated decryption succeeds. */
-        @Synchronized
-        fun commit(iv: ByteArray): Boolean {
-            if (iv.size != 12) return false
-            val nextPrefix = iv.copyOfRange(0, 4)
-            if (prefix != null && !MessageDigest.isEqual(prefix, nextPrefix)) return false
-            if (prefix == null) prefix = nextPrefix
-            var sequence = 0L
-            for (i in 4 until 12) {
-                if (sequence < 0L) return false
-                sequence = (sequence shl 8) or (iv[i].toLong() and 0xFFL)
-            }
-            if (sequence < 0L) return false
-            if (highest >= 0L && sequence <= highest - windowSize) return false
-            if (!seen.add(sequence)) return false
-            if (sequence > highest) highest = sequence
-            val minAllowed = (highest - windowSize + 1L).coerceAtLeast(0L)
-            while (seen.isNotEmpty() && seen.first() < minAllowed) seen.pollFirst()
-            return true
-        }
-    }
-
-    data class PairSessionKeysV3(
-        val sendControlKey: ByteArray,
-        val receiveControlKey: ByteArray,
-        val sendDataKey: ByteArray,
-        val receiveDataKey: ByteArray,
-        val sendControlNonces: NonceSequence = NonceSequence(),
-        val receiveControlReplay: ReplayWindow = ReplayWindow(),
-        val sendDataNonces: NonceSequence = NonceSequence(),
-        val receiveDataReplay: ReplayWindow = ReplayWindow(256L),
-        val transcriptHashB64u: String,
-        val sasWords: List<String>
-    )
-
-    private fun concat(vararg parts: ByteArray): ByteArray {
-        val size = parts.sumOf { it.size }
-        val out = ByteArray(size)
-        var offset = 0
-        parts.forEach { part -> System.arraycopy(part, 0, out, offset, part.size); offset += part.size }
-        return out
-    }
-
-    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key, "HmacSHA256"))
-        return mac.doFinal(data)
-    }
-
-    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
-        require(length in 1..(255 * 32))
-        val prk = hmacSha256(salt, ikm)
-        var previous = ByteArray(0)
-        val output = ByteArrayOutputStream()
-        var counter = 1
-        while (output.size() < length) {
-            previous = hmacSha256(prk, concat(previous, info, byteArrayOf(counter.toByte())))
-            output.write(previous)
-            counter++
-        }
-        return output.toByteArray().copyOf(length)
-    }
-
-    fun derivePairSessionKeysV3(
-        roomCode: String,
-        sharedSecret: ByteArray,
-        localIdentityPub: String,
-        remoteIdentityPub: String,
-        localEcdhPub: String,
-        remoteEcdhPub: String,
-        localNonceB64u: String,
-        remoteNonceB64u: String
-    ): PairSessionKeysV3 {
-        require(sharedSecret.size == 32) { "P-256 ECDH secret must be 32 bytes" }
-        require(localIdentityPub != remoteIdentityPub) { "Self-pairing is not allowed" }
-        val localIsLow = localIdentityPub < remoteIdentityPub
-        val lowIdentity = if (localIsLow) localIdentityPub else remoteIdentityPub
-        val highIdentity = if (localIsLow) remoteIdentityPub else localIdentityPub
-        val lowEcdh = if (localIsLow) localEcdhPub else remoteEcdhPub
-        val highEcdh = if (localIsLow) remoteEcdhPub else localEcdhPub
-        val lowNonce = if (localIsLow) localNonceB64u else remoteNonceB64u
-        val highNonce = if (localIsLow) remoteNonceB64u else localNonceB64u
-        val transcript = ("NATBeam-Session-Transcript-v3\n3\n" + roomCode.trim().uppercase() + "\n" +
-            lowIdentity + "\n" + highIdentity + "\n" + lowEcdh + "\n" + highEcdh + "\n" +
-            lowNonce + "\n" + highNonce).toByteArray(Charsets.UTF_8)
-        val transcriptHash = MessageDigest.getInstance("SHA-256").digest(transcript)
-        val salt = MessageDigest.getInstance("SHA-256").digest("NATBeam-HKDF-Salt-v3".toByteArray(Charsets.UTF_8))
-        val contextLabel = encodeBase64Url(transcriptHash)
-        fun derive(label: String): ByteArray = hkdfSha256(
-            sharedSecret,
-            salt,
-            "NATBeam/v3/$label|$contextLabel".toByteArray(Charsets.UTF_8),
-            32
-        )
-        val lowToHighControl = derive("low-to-high-control")
-        val highToLowControl = derive("high-to-low-control")
-        val lowToHighData = derive("low-to-high-data")
-        val highToLowData = derive("high-to-low-data")
-        val sasDigest = MessageDigest.getInstance("SHA-256").digest(
-            concat("NATBeam-SAS-v3|".toByteArray(Charsets.UTF_8), sharedSecret, transcriptHash)
-        )
-        val sasWords = (0 until 6).map { index ->
-            val value = (((sasDigest[index * 2].toInt() and 0xFF) shl 8) or
-                (sasDigest[index * 2 + 1].toInt() and 0xFF)) and 0x0FFF
-            "${SAS_WORDS[(value ushr 6) and 0x3F]}-${SAS_WORDS[value and 0x3F]}"
-        }
-        return PairSessionKeysV3(
-            sendControlKey = if (localIsLow) lowToHighControl else highToLowControl,
-            receiveControlKey = if (localIsLow) highToLowControl else lowToHighControl,
-            sendDataKey = if (localIsLow) lowToHighData else highToLowData,
-            receiveDataKey = if (localIsLow) highToLowData else lowToHighData,
-            transcriptHashB64u = encodeBase64Url(transcriptHash),
-            sasWords = sasWords
-        )
-    }
-
-    fun canonicalPeerKeyBindingPayloadV3(roomCode: String, identityPub: String, ecdhPub: String, nonceB64u: String): ByteArray {
-        require(identityPub.isNotBlank() && ecdhPub.isNotBlank() && nonceB64u.isNotBlank())
-        return "NATBeam-PeerKey-v3\n3\n${roomCode.trim().uppercase()}\n$identityPub\n$ecdhPub\n$nonceB64u".toByteArray(Charsets.UTF_8)
-    }
-
-    fun encryptControlEnvelopeV3(keyBytes: ByteArray, payload: JSONObject, sequence: NonceSequence): String {
-        val iv = sequence.next()
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        val aad = "NATBeam-Control-v3|$seq".toByteArray(Charsets.UTF_8)
-        val ct = encryptAesGcm(keyBytes, iv, payload.toString().toByteArray(Charsets.UTF_8), aad)
-        return JSONObject().put("_wt", JSONObject().put("iv", encodeBase64Url(iv)).put("ct", encodeBase64Url(ct))).toString()
-    }
-
-    fun decryptControlEnvelopeV3(keyBytes: ByteArray, rawJson: String, replay: ReplayWindow): JSONObject? {
-        val outer = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
-        val wt = outer.optJSONObject("_wt") ?: return null
-        val iv = runCatching { decodeBase64Url(wt.optString("iv", "")) }.getOrNull() ?: return null
-        val ct = runCatching { decodeBase64Url(wt.optString("ct", "")) }.getOrNull() ?: return null
-        if (iv.size != 12 || ct.size < 16) return null
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        if (seq < 0L) return null
-        val aad = "NATBeam-Control-v3|$seq".toByteArray(Charsets.UTF_8)
-        val plain = decryptAesGcm(keyBytes, iv, ct, aad)
-        if (!replay.commit(iv)) return null
-        return JSONObject(String(plain, Charsets.UTF_8))
-    }
-
-    fun encryptSessionDataChunkV3(
-        keyBytes: ByteArray,
-        sequence: NonceSequence,
-        transferId: String,
-        index: Long,
-        plaintext: ByteArray
-    ): Pair<ByteArray, ByteArray> {
-        val iv = sequence.next()
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        val aad = "NATBeam-Data-v3|$transferId|$index|$seq".toByteArray(Charsets.UTF_8)
-        return iv to encryptAesGcm(keyBytes, iv, plaintext, aad)
-    }
-
-    fun decryptSessionDataChunkV3(
-        keyBytes: ByteArray,
-        replay: ReplayWindow,
-        transferId: String,
-        index: Long,
-        iv: ByteArray,
-        ciphertext: ByteArray
-    ): ByteArray {
-        require(iv.size == 12)
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        require(seq >= 0L)
-        val aad = "NATBeam-Data-v3|$transferId|$index|$seq".toByteArray(Charsets.UTF_8)
-        val plain = decryptAesGcm(keyBytes, iv, ciphertext, aad)
-        check(replay.commit(iv)) { "Replayed or invalid session data packet" }
-        return plain
-    }
-
     fun derivePairSessionKey(
         roomCode: String,
         sharedX32: ByteArray,
@@ -479,16 +279,6 @@ object NatBeamCrypto {
             a.trim().lowercase().toByteArray(Charsets.UTF_8),
             b.trim().lowercase().toByteArray(Charsets.UTF_8)
         )
-
-    fun computeHostFingerprintB64u(pubOrFpB64u: String): String {
-        val trimmed = pubOrFpB64u.trim()
-        if (trimmed.isEmpty()) return ""
-        return runCatching {
-            val raw = decodeBase64Url(trimmed)
-            if (raw.size == 16) encodeBase64Url(raw)
-            else encodeBase64Url(MessageDigest.getInstance("SHA-256").digest(raw).copyOf(16))
-        }.getOrDefault("")
-    }
 
     fun newSha256(): MessageDigest = MessageDigest.getInstance("SHA-256")
 

@@ -60,19 +60,11 @@ class HotspotManager(private val context: Context) {
                         @Suppress("DEPRECATION")
                         res.wifiConfiguration?.preSharedKey.orEmpty().trim('"')
                     }
-                    // Poll until the kernel assigns the AP interface IPv4 address (up to ~2.5s).
-                    val startedWaitMs = System.currentTimeMillis()
-                    val pollIp = object : Runnable {
-                        override fun run() {
-                            val detected = detectHotspotIpv4Address()
-                            if (detected != null || System.currentTimeMillis() - startedWaitMs >= 2500L) {
-                                onStarted(HotspotCredentials(ssid, password, detected ?: "192.168.43.1"))
-                            } else {
-                                mainHandler.postDelayed(this, 150L)
-                            }
-                        }
-                    }
-                    mainHandler.postDelayed(pollIp, 150L)
+                    // Give the kernel a short moment to assign the AP interface IPv4 address.
+                    mainHandler.postDelayed({
+                        val ip = detectHotspotIpv4Address() ?: "192.168.43.1"
+                        onStarted(HotspotCredentials(ssid, password, ip))
+                    }, 350L)
                 }
 
                 override fun onStopped() {

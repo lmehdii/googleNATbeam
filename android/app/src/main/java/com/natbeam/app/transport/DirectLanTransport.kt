@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap
  * High-speed Android <-> Android direct TCP transport with zero WebRTC/DTLS double overhead.
  *
  * Wire frame format:
- *   [1 byte type: 0x01=control JSON, 0x02=binary chunk, 0x04=ping, 0x05=pong]
+ *   [1 byte type: 0x01=control JSON, 0x02=binary chunk, 0x03=resume offset, 0x04=ping, 0x05=pong]
  *   [4 bytes BE payloadLen]
  *   [12 bytes random IV]
  *   [AES-256-GCM ciphertext + 16 byte tag]
@@ -30,11 +30,13 @@ class DirectLanTransport(
     private val onConnected: (Socket, Boolean) -> Unit,
     private val onControl: (String, Socket) -> Unit,
     private val onBinary: (ByteArray, Socket) -> Unit,
+    private val onResumeRequested: (String, Socket) -> Unit,
     private val onDisconnected: (Socket) -> Unit
 ) {
     companion object {
         const val TYPE_CONTROL: Byte = 0x01
         const val TYPE_BINARY: Byte = 0x02
+        const val TYPE_RESUME: Byte = 0x03
         const val TYPE_PING: Byte = 0x04
         const val TYPE_PONG: Byte = 0x05
         const val SOCKET_BUFFER_BYTES = 512 * 1024
@@ -44,8 +46,6 @@ class DirectLanTransport(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val outputStreams = ConcurrentHashMap<Socket, DataOutputStream>()
-    private fun frameAad(frameType: Byte): ByteArray =
-        "natbeam-lan-v2|${frameType.toInt()}".toByteArray(Charsets.UTF_8)
 
     fun startServer(preferredPort: Int = 0): Int {
         close()
@@ -99,7 +99,7 @@ class DirectLanTransport(
         if (socket.isClosed) return false
         return runCatching {
             val iv = NatBeamCrypto.randomIv()
-            val ct = NatBeamCrypto.encryptAesGcm(roomKey, iv, payload, frameAad(frameType))
+            val ct = NatBeamCrypto.encryptAesGcm(roomKey, iv, payload)
             val out = outputStreams.getOrPut(socket) {
                 DataOutputStream(BufferedOutputStream(socket.getOutputStream(), SOCKET_BUFFER_BYTES))
             }
@@ -131,13 +131,11 @@ class DirectLanTransport(
                     input.readFully(buf)
                     val iv = buf.copyOfRange(0, 12)
                     val ct = buf.copyOfRange(12, buf.size)
-                    val aad = frameAad(frameType)
-                    // This is only an outer LAN framing layer. Inner control and file payloads
-                    // are independently encrypted with the authenticated pairwise session keys.
-                    val plain = NatBeamCrypto.decryptAesGcm(roomKey, iv, ct, aad)
+                    val plain = NatBeamCrypto.decryptAesGcm(roomKey, iv, ct)
                     when (frameType) {
                         TYPE_CONTROL -> onControl(String(plain, Charsets.UTF_8), socket)
                         TYPE_BINARY -> onBinary(plain, socket)
+                        TYPE_RESUME -> onResumeRequested(String(plain, Charsets.UTF_8), socket)
                         TYPE_PING -> sendFrame(socket, TYPE_PONG, plain)
                         else -> Unit
                     }
@@ -146,7 +144,7 @@ class DirectLanTransport(
                 // Socket closed or tampered frame rejected by GCM tag
             } finally {
                 outputStreams.remove(socket)
-                        runCatching { socket.close() }
+                runCatching { socket.close() }
                 onDisconnected(socket)
             }
         }
@@ -154,7 +152,6 @@ class DirectLanTransport(
 
     private fun tuneSocket(socket: Socket) {
         socket.tcpNoDelay = true
-        socket.soTimeout = 30_000
         runCatching { socket.sendBufferSize = SOCKET_BUFFER_BYTES }
         runCatching { socket.receiveBufferSize = SOCKET_BUFFER_BYTES }
     }

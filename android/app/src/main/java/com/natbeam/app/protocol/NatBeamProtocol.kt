@@ -30,8 +30,6 @@ object NatBeamProtocol {
     const val LOCAL_HTTP_PORT = 45457
     const val LAN_HEAD_START_MS = 900L
     const val DEFAULT_FALLBACK_CHUNK_BYTES = 64 * 1024 - 256 // 65280 — matches browser computeChunkSize(65536)
-    const val MAX_TRANSFER_CHUNK_SIZE = 1024 * 1024
-    const val MAX_TRANSFER_TOTAL_CHUNKS = 4_000_000L
 
     val DEFAULT_TRACKERS = listOf(
         "wss://tracker.openwebtorrent.com",
@@ -46,7 +44,7 @@ object NatBeamProtocol {
     )
 
     private val random = SecureRandom()
-    private val PRE_ADMISSION_KINDS = setOf("hello", "session:confirm", "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye")
+    private val PRE_ADMISSION_KINDS = setOf("hello", "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye")
 
     fun isHostControlKind(kind: String): Boolean =
         kind == "host:approved" || kind == "host:declined" || kind == "host:kicked"
@@ -94,20 +92,14 @@ object NatBeamProtocol {
         baseUrl: String,
         roomCode: String,
         keyB64u: String,
-        hostPubOrFpB64u: String? = null
+        hostPubB64u: String? = null
     ): String {
         val cleanBase = normalizeWebBaseUrl(baseUrl)
-        val fp = hostPubOrFpB64u?.takeIf { it.isNotBlank() }?.let { NatBeamCrypto.computeHostFingerprintB64u(it) }.orEmpty()
-        val hostPart = if (fp.isNotEmpty()) "&hf=${java.net.URLEncoder.encode(fp, "UTF-8")}" else ""
+        val hostPart = if (!hostPubB64u.isNullOrBlank()) "&h=${java.net.URLEncoder.encode(hostPubB64u.trim(), "UTF-8")}" else ""
         return "${cleanBase}?room=${normalizeRoomCode(roomCode)}#k=$keyB64u$hostPart"
     }
 
-    data class ParsedInvite(
-        val room: String,
-        val key: String?,
-        val hostPub: String? = null,
-        val hostFp: String? = null
-    )
+    data class ParsedInvite(val room: String, val key: String?, val hostPub: String? = null)
 
     fun parseInviteInput(raw: String): ParsedInvite? {
         val trimmed = raw.trim()
@@ -125,21 +117,10 @@ object NatBeamProtocol {
             val room = queryParams["room"]?.takeIf { it.isNotBlank() } ?: return null
             val hostPub = fragmentParams["h"]?.takeIf { it.isNotBlank() }
                 ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-            val hostFp = fragmentParams["hf"]?.takeIf { it.isNotBlank() }
-                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                ?: hostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
-            return ParsedInvite(normalizeRoomCode(room), fragmentParams["k"]?.takeIf { it.isNotBlank() }, hostPub, hostFp)
+            return ParsedInvite(normalizeRoomCode(room), fragmentParams["k"]?.takeIf { it.isNotBlank() }, hostPub)
         }
         val normalized = normalizeRoomCode(trimmed)
-        return if (Regex("^[A-Z0-9-]{4,16}$").matches(normalized)) ParsedInvite(normalized, null, null, null) else null
-    }
-
-    fun validateFileOffer(size: Long, chunkSize: Int, totalChunks: Long): Boolean {
-        if (size < 0L) return false
-        if (chunkSize !in 1..MAX_TRANSFER_CHUNK_SIZE) return false
-        if (totalChunks < 0L || totalChunks > MAX_TRANSFER_TOTAL_CHUNKS) return false
-        val expected = if (size == 0L) 0L else (size + chunkSize.toLong() - 1L) / chunkSize.toLong()
-        return totalChunks == expected
+        return if (Regex("^[A-Z0-9-]{4,16}$").matches(normalized)) ParsedInvite(normalized, null, null) else null
     }
 
     fun escapeWifiQrValue(value: String): String = buildString(value.length + 4) {
@@ -162,10 +143,9 @@ object NatBeamProtocol {
         httpPort: Int,
         roomCode: String,
         keyB64u: String,
-        hostPubOrFpB64u: String? = null
+        hostPubB64u: String? = null
     ): String {
-        val fp = hostPubOrFpB64u?.takeIf { it.isNotBlank() }?.let { NatBeamCrypto.computeHostFingerprintB64u(it) }.orEmpty()
-        val hostPart = if (fp.isNotEmpty()) "&hf=${java.net.URLEncoder.encode(fp, "UTF-8")}" else ""
+        val hostPart = if (!hostPubB64u.isNullOrBlank()) "&h=${java.net.URLEncoder.encode(hostPubB64u.trim(), "UTF-8")}" else ""
         return "http://$hostIp:$httpPort/?room=${normalizeRoomCode(roomCode)}#k=$keyB64u$hostPart"
     }
 
@@ -176,12 +156,11 @@ object NatBeamProtocol {
         tcpPort: Int,
         roomCode: String,
         keyB64u: String,
-        hostPubOrFpB64u: String? = null
+        hostPubB64u: String? = null
     ): String {
         val encS = java.net.URLEncoder.encode(ssid, "UTF-8")
         val encP = java.net.URLEncoder.encode(password, "UTF-8")
-        val fp = hostPubOrFpB64u?.takeIf { it.isNotBlank() }?.let { NatBeamCrypto.computeHostFingerprintB64u(it) }.orEmpty()
-        val hostPart = if (fp.isNotEmpty()) "&hf=${java.net.URLEncoder.encode(fp, "UTF-8")}" else ""
+        val hostPart = if (!hostPubB64u.isNullOrBlank()) "&h=${java.net.URLEncoder.encode(hostPubB64u.trim(), "UTF-8")}" else ""
         return "natbeam-hs://join?s=$encS&p=$encP&ip=$hostIp&port=$tcpPort&room=${normalizeRoomCode(roomCode)}#k=$keyB64u$hostPart"
     }
 
@@ -192,8 +171,7 @@ object NatBeamProtocol {
         val tcpPort: Int,
         val room: String,
         val key: String,
-        val hostPub: String? = null,
-        val hostFp: String? = null
+        val hostPub: String? = null
     )
 
     fun parseHotspotAppQr(raw: String): HotspotJoinPayload? {
@@ -217,11 +195,8 @@ object NatBeamProtocol {
             val key = fragment["k"].orEmpty()
             val hostPub = fragment["h"]?.takeIf { it.isNotBlank() }
                 ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-            val hostFp = fragment["hf"]?.takeIf { it.isNotBlank() }
-                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                ?: hostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
             if (hostIp.isBlank() || port !in 1..65535 || room.isBlank() || key.isBlank()) null
-            else HotspotJoinPayload(ssid, password, hostIp, port, room, key, hostPub, hostFp)
+            else HotspotJoinPayload(ssid, password, hostIp, port, room, key, hostPub)
         }.getOrNull()
     }
 
@@ -331,15 +306,6 @@ object NatBeamProtocol {
         "natbeam-host-v2|$kind|${normalizeRoomCode(roomCode)}|$hostPub|$targetInstanceId|$seq|$issuedAt"
             .toByteArray(Charsets.UTF_8)
 
-    fun canonicalPeerKeyBindingPayloadV3(
-        roomCode: String,
-        identityPub: String,
-        ecdhPub: String,
-        nonceB64u: String
-    ): ByteArray = NatBeamCrypto.canonicalPeerKeyBindingPayloadV3(
-        normalizeRoomCode(roomCode), identityPub, ecdhPub, nonceB64u
-    )
-
     fun canonicalPairAckPayload(
         roomCode: String,
         hostPub: String,
@@ -349,14 +315,6 @@ object NatBeamProtocol {
         issuedAt: Long
     ): ByteArray =
         "natbeam-pair-v2|${normalizeRoomCode(roomCode)}|$hostPub|$hostEcdhPub|$clientIdPub|$clientEcdhPub|$issuedAt"
-            .toByteArray(Charsets.UTF_8)
-
-    fun canonicalEcdhBindingPayload(
-        roomCode: String,
-        idPub: String,
-        ecdhPub: String
-    ): ByteArray =
-        "natbeam-ecdh-v2|${normalizeRoomCode(roomCode)}|$idPub|$ecdhPub"
             .toByteArray(Charsets.UTF_8)
 
     data class DecodedDirectSignal(

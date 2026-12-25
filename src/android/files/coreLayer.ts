@@ -10,47 +10,15 @@ export const CORE_LAYER_FILES: AndroidProjectFile[] = [
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.os.Build
-import android.os.Process
-import android.util.Log
-import java.io.PrintWriter
-import java.io.StringWriter
-import java.time.Instant
 import com.natbeam.app.service.TransferForegroundService
 import com.natbeam.app.storage.TempTransferStorage
 
 class NatBeamApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        installCrashRecorder()
-        // Cleanup is best-effort: stale temp cleanup must never prevent the app from opening.
-        runCatching { TempTransferStorage(this).cleanupStaleFiles() }
-            .onFailure { Log.w("NATBeam", "Temporary-file cleanup failed", it) }
+        // Delete any incomplete temporary files left over from prior kills or crashes.
+        TempTransferStorage(this).cleanupStaleFiles()
         createNotificationChannel()
-    }
-
-    private fun installCrashRecorder() {
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            runCatching {
-                val stack = StringWriter().also { writer -> error.printStackTrace(PrintWriter(writer)) }.toString()
-                val report = buildString {
-                    appendLine("NATBeam unexpected shutdown")
-                    appendLine("Time: \${Instant.now()}")
-                    appendLine("Android: \${Build.VERSION.RELEASE} (SDK \${Build.VERSION.SDK_INT})")
-                    appendLine("Thread: \${thread.name}")
-                    appendLine()
-                    append(stack)
-                }
-                openFileOutput("natbeam-last-crash.txt", MODE_PRIVATE).use { it.write(report.toByteArray(Charsets.UTF_8)) }
-                Log.e("NATBeam", "Unexpected application shutdown; report saved internally", error)
-            }
-            if (previous != null) previous.uncaughtException(thread, error)
-            else {
-                Process.killProcess(Process.myPid())
-                kotlin.system.exitProcess(10)
-            }
-        }
     }
 
     private fun createNotificationChannel() {
@@ -111,13 +79,10 @@ data class PeerState(
     val protocol: String? = null,
     val rttMs: Int? = null,
     val verified: Boolean = false,
-    val securityReady: Boolean = false,
-    val securityVersion: Int? = null,
     val admission: PeerAdmission = PeerAdmission.PENDING,
     val remoteIsHost: Boolean = false,
     val pub: String = "",
     val sasWords: String = "",
-    val isIpOnlyPaired: Boolean = false,
     val lastSeenAt: Long = System.currentTimeMillis()
 )
 
@@ -217,14 +182,11 @@ data class NatBeamUiState(
   {
     path: 'app/src/main/java/com/natbeam/app/crypto/NatBeamCrypto.kt',
     category: 'core',
-    summary: 'Versioned P-256 ECDH/ECDSA, HKDF-SHA256 directional session keys, AES-256-GCM nonce/replay protection and secure storage',
+    summary: 'ThreadLocal AES-256-GCM cipher, _wt envelope encrypt/decrypt, SHA-1 info_hash, SAS words, constant-time SHA-256 compare',
     content: `package com.natbeam.app.crypto
 
 import org.json.JSONObject
 import java.math.BigInteger
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
-import java.io.ByteArrayOutputStream
 import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -240,7 +202,6 @@ import java.security.spec.ECParameterSpec
 import java.security.spec.ECPoint
 import java.security.spec.ECPublicKeySpec
 import java.util.Base64
-import java.util.TreeSet
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
 import javax.crypto.Mac
@@ -281,8 +242,8 @@ object NatBeamCrypto {
     fun decodeBase64Url(encoded: String): ByteArray {
         val normalized = encoded.trim().replace('-', '+').replace('_', '/')
         val padded = when (normalized.length % 4) {
-            2 -> "$normalized=="
-            3 -> "$normalized="
+            2 -> "\$normalized=="
+            3 -> "\$normalized="
             else -> normalized
         }
         return Base64.getDecoder().decode(padded)
@@ -431,202 +392,6 @@ object NatBeamCrypto {
         return ka.generateSecret()
     }
 
-
-    class NonceSequence {
-        private val prefix = randomBytes(4)
-        private var nextValue = 0L
-
-        @Synchronized
-        fun next(): ByteArray {
-            check(nextValue >= 0L && nextValue < Long.MAX_VALUE) { "Session nonce sequence exhausted; reconnect required" }
-            val value = nextValue++
-            return ByteArray(12).also { out ->
-                System.arraycopy(prefix, 0, out, 0, 4)
-                for (i in 0 until 8) out[4 + i] = (value ushr (56 - 8 * i)).toByte()
-            }
-        }
-    }
-
-    class ReplayWindow(private val windowSize: Long = 128L) {
-        private var prefix: ByteArray? = null
-        private var highest = -1L
-        private val seen = TreeSet<Long>()
-
-        init { require(windowSize in 1L..1024L) }
-
-        /** Call only after authenticated decryption succeeds. */
-        @Synchronized
-        fun commit(iv: ByteArray): Boolean {
-            if (iv.size != 12) return false
-            val nextPrefix = iv.copyOfRange(0, 4)
-            if (prefix != null && !MessageDigest.isEqual(prefix, nextPrefix)) return false
-            if (prefix == null) prefix = nextPrefix
-            var sequence = 0L
-            for (i in 4 until 12) {
-                if (sequence < 0L) return false
-                sequence = (sequence shl 8) or (iv[i].toLong() and 0xFFL)
-            }
-            if (sequence < 0L) return false
-            if (highest >= 0L && sequence <= highest - windowSize) return false
-            if (!seen.add(sequence)) return false
-            if (sequence > highest) highest = sequence
-            val minAllowed = (highest - windowSize + 1L).coerceAtLeast(0L)
-            while (seen.isNotEmpty() && seen.first() < minAllowed) seen.pollFirst()
-            return true
-        }
-    }
-
-    data class PairSessionKeysV3(
-        val sendControlKey: ByteArray,
-        val receiveControlKey: ByteArray,
-        val sendDataKey: ByteArray,
-        val receiveDataKey: ByteArray,
-        val sendControlNonces: NonceSequence = NonceSequence(),
-        val receiveControlReplay: ReplayWindow = ReplayWindow(),
-        val sendDataNonces: NonceSequence = NonceSequence(),
-        val receiveDataReplay: ReplayWindow = ReplayWindow(256L),
-        val transcriptHashB64u: String,
-        val sasWords: List<String>
-    )
-
-    private fun concat(vararg parts: ByteArray): ByteArray {
-        val size = parts.sumOf { it.size }
-        val out = ByteArray(size)
-        var offset = 0
-        parts.forEach { part -> System.arraycopy(part, 0, out, offset, part.size); offset += part.size }
-        return out
-    }
-
-    private fun hmacSha256(key: ByteArray, data: ByteArray): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(key, "HmacSHA256"))
-        return mac.doFinal(data)
-    }
-
-    private fun hkdfSha256(ikm: ByteArray, salt: ByteArray, info: ByteArray, length: Int): ByteArray {
-        require(length in 1..(255 * 32))
-        val prk = hmacSha256(salt, ikm)
-        var previous = ByteArray(0)
-        val output = ByteArrayOutputStream()
-        var counter = 1
-        while (output.size() < length) {
-            previous = hmacSha256(prk, concat(previous, info, byteArrayOf(counter.toByte())))
-            output.write(previous)
-            counter++
-        }
-        return output.toByteArray().copyOf(length)
-    }
-
-    fun derivePairSessionKeysV3(
-        roomCode: String,
-        sharedSecret: ByteArray,
-        localIdentityPub: String,
-        remoteIdentityPub: String,
-        localEcdhPub: String,
-        remoteEcdhPub: String,
-        localNonceB64u: String,
-        remoteNonceB64u: String
-    ): PairSessionKeysV3 {
-        require(sharedSecret.size == 32) { "P-256 ECDH secret must be 32 bytes" }
-        require(localIdentityPub != remoteIdentityPub) { "Self-pairing is not allowed" }
-        val localIsLow = localIdentityPub < remoteIdentityPub
-        val lowIdentity = if (localIsLow) localIdentityPub else remoteIdentityPub
-        val highIdentity = if (localIsLow) remoteIdentityPub else localIdentityPub
-        val lowEcdh = if (localIsLow) localEcdhPub else remoteEcdhPub
-        val highEcdh = if (localIsLow) remoteEcdhPub else localEcdhPub
-        val lowNonce = if (localIsLow) localNonceB64u else remoteNonceB64u
-        val highNonce = if (localIsLow) remoteNonceB64u else localNonceB64u
-        val transcript = ("NATBeam-Session-Transcript-v3\\n3\\n" + roomCode.trim().uppercase() + "\\n" +
-            lowIdentity + "\\n" + highIdentity + "\\n" + lowEcdh + "\\n" + highEcdh + "\\n" +
-            lowNonce + "\\n" + highNonce).toByteArray(Charsets.UTF_8)
-        val transcriptHash = MessageDigest.getInstance("SHA-256").digest(transcript)
-        val salt = MessageDigest.getInstance("SHA-256").digest("NATBeam-HKDF-Salt-v3".toByteArray(Charsets.UTF_8))
-        val contextLabel = encodeBase64Url(transcriptHash)
-        fun derive(label: String): ByteArray = hkdfSha256(
-            sharedSecret,
-            salt,
-            "NATBeam/v3/$label|$contextLabel".toByteArray(Charsets.UTF_8),
-            32
-        )
-        val lowToHighControl = derive("low-to-high-control")
-        val highToLowControl = derive("high-to-low-control")
-        val lowToHighData = derive("low-to-high-data")
-        val highToLowData = derive("high-to-low-data")
-        val sasDigest = MessageDigest.getInstance("SHA-256").digest(
-            concat("NATBeam-SAS-v3|".toByteArray(Charsets.UTF_8), sharedSecret, transcriptHash)
-        )
-        val sasWords = (0 until 6).map { index ->
-            val value = (((sasDigest[index * 2].toInt() and 0xFF) shl 8) or
-                (sasDigest[index * 2 + 1].toInt() and 0xFF)) and 0x0FFF
-            "\${SAS_WORDS[(value ushr 6) and 0x3F]}-\${SAS_WORDS[value and 0x3F]}"
-        }
-        return PairSessionKeysV3(
-            sendControlKey = if (localIsLow) lowToHighControl else highToLowControl,
-            receiveControlKey = if (localIsLow) highToLowControl else lowToHighControl,
-            sendDataKey = if (localIsLow) lowToHighData else highToLowData,
-            receiveDataKey = if (localIsLow) highToLowData else lowToHighData,
-            transcriptHashB64u = encodeBase64Url(transcriptHash),
-            sasWords = sasWords
-        )
-    }
-
-    fun canonicalPeerKeyBindingPayloadV3(roomCode: String, identityPub: String, ecdhPub: String, nonceB64u: String): ByteArray {
-        require(identityPub.isNotBlank() && ecdhPub.isNotBlank() && nonceB64u.isNotBlank())
-        return "NATBeam-PeerKey-v3\\n3\\n\${roomCode.trim().uppercase()}\\n$identityPub\\n$ecdhPub\\n$nonceB64u".toByteArray(Charsets.UTF_8)
-    }
-
-    fun encryptControlEnvelopeV3(keyBytes: ByteArray, payload: JSONObject, sequence: NonceSequence): String {
-        val iv = sequence.next()
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        val aad = "NATBeam-Control-v3|$seq".toByteArray(Charsets.UTF_8)
-        val ct = encryptAesGcm(keyBytes, iv, payload.toString().toByteArray(Charsets.UTF_8), aad)
-        return JSONObject().put("_wt", JSONObject().put("iv", encodeBase64Url(iv)).put("ct", encodeBase64Url(ct))).toString()
-    }
-
-    fun decryptControlEnvelopeV3(keyBytes: ByteArray, rawJson: String, replay: ReplayWindow): JSONObject? {
-        val outer = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
-        val wt = outer.optJSONObject("_wt") ?: return null
-        val iv = runCatching { decodeBase64Url(wt.optString("iv", "")) }.getOrNull() ?: return null
-        val ct = runCatching { decodeBase64Url(wt.optString("ct", "")) }.getOrNull() ?: return null
-        if (iv.size != 12 || ct.size < 16) return null
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        if (seq < 0L) return null
-        val aad = "NATBeam-Control-v3|$seq".toByteArray(Charsets.UTF_8)
-        val plain = decryptAesGcm(keyBytes, iv, ct, aad)
-        if (!replay.commit(iv)) return null
-        return JSONObject(String(plain, Charsets.UTF_8))
-    }
-
-    fun encryptSessionDataChunkV3(
-        keyBytes: ByteArray,
-        sequence: NonceSequence,
-        transferId: String,
-        index: Long,
-        plaintext: ByteArray
-    ): Pair<ByteArray, ByteArray> {
-        val iv = sequence.next()
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        val aad = "NATBeam-Data-v3|$transferId|$index|$seq".toByteArray(Charsets.UTF_8)
-        return iv to encryptAesGcm(keyBytes, iv, plaintext, aad)
-    }
-
-    fun decryptSessionDataChunkV3(
-        keyBytes: ByteArray,
-        replay: ReplayWindow,
-        transferId: String,
-        index: Long,
-        iv: ByteArray,
-        ciphertext: ByteArray
-    ): ByteArray {
-        require(iv.size == 12)
-        val seq = ByteBuffer.wrap(iv, 4, 8).order(ByteOrder.BIG_ENDIAN).long
-        require(seq >= 0L)
-        val aad = "NATBeam-Data-v3|$transferId|$index|$seq".toByteArray(Charsets.UTF_8)
-        val plain = decryptAesGcm(keyBytes, iv, ciphertext, aad)
-        check(replay.commit(iv)) { "Replayed or invalid session data packet" }
-        return plain
-    }
-
     fun derivePairSessionKey(
         roomCode: String,
         sharedX32: ByteArray,
@@ -686,7 +451,7 @@ object NatBeamCrypto {
     }
 
     fun computeSasWords(roomCode: String, keyB64u: String): List<String> {
-        val input = "NATBeam-SAS-v1:\${roomCode.trim().uppercase()}:$keyB64u".toByteArray(Charsets.UTF_8)
+        val input = "NATBeam-SAS-v1:\${roomCode.trim().uppercase()}:\$keyB64u".toByteArray(Charsets.UTF_8)
         val digest = MessageDigest.getInstance("SHA-256").digest(input)
         return (0 until 4).map { idx -> SAS_WORDS[(digest[idx].toInt() and 0xFF) % SAS_WORDS.size] }
     }
@@ -699,16 +464,6 @@ object NatBeamCrypto {
             a.trim().lowercase().toByteArray(Charsets.UTF_8),
             b.trim().lowercase().toByteArray(Charsets.UTF_8)
         )
-
-    fun computeHostFingerprintB64u(pubOrFpB64u: String): String {
-        val trimmed = pubOrFpB64u.trim()
-        if (trimmed.isEmpty()) return ""
-        return runCatching {
-            val raw = decodeBase64Url(trimmed)
-            if (raw.size == 16) encodeBase64Url(raw)
-            else encodeBase64Url(MessageDigest.getInstance("SHA-256").digest(raw).copyOf(16))
-        }.getOrDefault("")
-    }
 
     fun newSha256(): MessageDigest = MessageDigest.getInstance("SHA-256")
 
@@ -752,8 +507,6 @@ object NatBeamProtocol {
     const val LOCAL_HTTP_PORT = 45457
     const val LAN_HEAD_START_MS = 900L
     const val DEFAULT_FALLBACK_CHUNK_BYTES = 64 * 1024 - 256 // 65280 — matches browser computeChunkSize(65536)
-    const val MAX_TRANSFER_CHUNK_SIZE = 1024 * 1024
-    const val MAX_TRANSFER_TOTAL_CHUNKS = 4_000_000L
 
     val DEFAULT_TRACKERS = listOf(
         "wss://tracker.openwebtorrent.com",
@@ -768,7 +521,7 @@ object NatBeamProtocol {
     )
 
     private val random = SecureRandom()
-    private val PRE_ADMISSION_KINDS = setOf("hello", "session:confirm", "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye")
+    private val PRE_ADMISSION_KINDS = setOf("hello", "host:approved", "host:declined", "host:kicked", "ping", "pong", "bye")
 
     fun isHostControlKind(kind: String): Boolean =
         kind == "host:approved" || kind == "host:declined" || kind == "host:kicked"
@@ -802,13 +555,13 @@ object NatBeamProtocol {
         return runCatching {
             val withScheme = if (trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true)) {
                 trimmed
-            } else "https://$trimmed"
+            } else "https://\$trimmed"
             val uri = URI(withScheme)
             val path = if (uri.rawPath.isNullOrEmpty() || uri.rawPath == "/") "/" else {
                 if (uri.rawPath.endsWith("/")) uri.rawPath else "\${uri.rawPath}/"
             }
             val port = if (uri.port > 0) ":\${uri.port}" else ""
-            "\${uri.scheme}://\${uri.host}$port$path"
+            "\${uri.scheme}://\${uri.host}\$port\$path"
         }.getOrDefault(DEFAULT_WEB_BASE_URL)
     }
 
@@ -816,20 +569,14 @@ object NatBeamProtocol {
         baseUrl: String,
         roomCode: String,
         keyB64u: String,
-        hostPubOrFpB64u: String? = null
+        hostPubB64u: String? = null
     ): String {
         val cleanBase = normalizeWebBaseUrl(baseUrl)
-        val fp = hostPubOrFpB64u?.takeIf { it.isNotBlank() }?.let { NatBeamCrypto.computeHostFingerprintB64u(it) }.orEmpty()
-        val hostPart = if (fp.isNotEmpty()) "&hf=\${java.net.URLEncoder.encode(fp, "UTF-8")}" else ""
-        return "\${cleanBase}?room=\${normalizeRoomCode(roomCode)}#k=$keyB64u$hostPart"
+        val hostPart = if (!hostPubB64u.isNullOrBlank()) "&h=\${java.net.URLEncoder.encode(hostPubB64u.trim(), "UTF-8")}" else ""
+        return "\${cleanBase}?room=\${normalizeRoomCode(roomCode)}#k=\$keyB64u\$hostPart"
     }
 
-    data class ParsedInvite(
-        val room: String,
-        val key: String?,
-        val hostPub: String? = null,
-        val hostFp: String? = null
-    )
+    data class ParsedInvite(val room: String, val key: String?, val hostPub: String? = null)
 
     fun parseInviteInput(raw: String): ParsedInvite? {
         val trimmed = raw.trim()
@@ -847,21 +594,10 @@ object NatBeamProtocol {
             val room = queryParams["room"]?.takeIf { it.isNotBlank() } ?: return null
             val hostPub = fragmentParams["h"]?.takeIf { it.isNotBlank() }
                 ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-            val hostFp = fragmentParams["hf"]?.takeIf { it.isNotBlank() }
-                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                ?: hostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
-            return ParsedInvite(normalizeRoomCode(room), fragmentParams["k"]?.takeIf { it.isNotBlank() }, hostPub, hostFp)
+            return ParsedInvite(normalizeRoomCode(room), fragmentParams["k"]?.takeIf { it.isNotBlank() }, hostPub)
         }
         val normalized = normalizeRoomCode(trimmed)
-        return if (Regex("^[A-Z0-9-]{4,16}$").matches(normalized)) ParsedInvite(normalized, null, null, null) else null
-    }
-
-    fun validateFileOffer(size: Long, chunkSize: Int, totalChunks: Long): Boolean {
-        if (size < 0L) return false
-        if (chunkSize !in 1..MAX_TRANSFER_CHUNK_SIZE) return false
-        if (totalChunks < 0L || totalChunks > MAX_TRANSFER_TOTAL_CHUNKS) return false
-        val expected = if (size == 0L) 0L else (size + chunkSize.toLong() - 1L) / chunkSize.toLong()
-        return totalChunks == expected
+        return if (Regex("^[A-Z0-9-]{4,16}$").matches(normalized)) ParsedInvite(normalized, null, null) else null
     }
 
     fun escapeWifiQrValue(value: String): String = buildString(value.length + 4) {
@@ -884,11 +620,10 @@ object NatBeamProtocol {
         httpPort: Int,
         roomCode: String,
         keyB64u: String,
-        hostPubOrFpB64u: String? = null
+        hostPubB64u: String? = null
     ): String {
-        val fp = hostPubOrFpB64u?.takeIf { it.isNotBlank() }?.let { NatBeamCrypto.computeHostFingerprintB64u(it) }.orEmpty()
-        val hostPart = if (fp.isNotEmpty()) "&hf=\${java.net.URLEncoder.encode(fp, "UTF-8")}" else ""
-        return "http://$hostIp:$httpPort/?room=\${normalizeRoomCode(roomCode)}#k=$keyB64u$hostPart"
+        val hostPart = if (!hostPubB64u.isNullOrBlank()) "&h=\${java.net.URLEncoder.encode(hostPubB64u.trim(), "UTF-8")}" else ""
+        return "http://\$hostIp:\$httpPort/?room=\${normalizeRoomCode(roomCode)}#k=\$keyB64u\$hostPart"
     }
 
     fun buildHotspotAppQrPayload(
@@ -898,13 +633,12 @@ object NatBeamProtocol {
         tcpPort: Int,
         roomCode: String,
         keyB64u: String,
-        hostPubOrFpB64u: String? = null
+        hostPubB64u: String? = null
     ): String {
         val encS = java.net.URLEncoder.encode(ssid, "UTF-8")
         val encP = java.net.URLEncoder.encode(password, "UTF-8")
-        val fp = hostPubOrFpB64u?.takeIf { it.isNotBlank() }?.let { NatBeamCrypto.computeHostFingerprintB64u(it) }.orEmpty()
-        val hostPart = if (fp.isNotEmpty()) "&hf=\${java.net.URLEncoder.encode(fp, "UTF-8")}" else ""
-        return "natbeam-hs://join?s=$encS&p=$encP&ip=$hostIp&port=$tcpPort&room=\${normalizeRoomCode(roomCode)}#k=$keyB64u$hostPart"
+        val hostPart = if (!hostPubB64u.isNullOrBlank()) "&h=\${java.net.URLEncoder.encode(hostPubB64u.trim(), "UTF-8")}" else ""
+        return "natbeam-hs://join?s=\$encS&p=\$encP&ip=\$hostIp&port=\$tcpPort&room=\${normalizeRoomCode(roomCode)}#k=\$keyB64u\$hostPart"
     }
 
     data class HotspotJoinPayload(
@@ -914,8 +648,7 @@ object NatBeamProtocol {
         val tcpPort: Int,
         val room: String,
         val key: String,
-        val hostPub: String? = null,
-        val hostFp: String? = null
+        val hostPub: String? = null
     )
 
     fun parseHotspotAppQr(raw: String): HotspotJoinPayload? {
@@ -939,11 +672,8 @@ object NatBeamProtocol {
             val key = fragment["k"].orEmpty()
             val hostPub = fragment["h"]?.takeIf { it.isNotBlank() }
                 ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-            val hostFp = fragment["hf"]?.takeIf { it.isNotBlank() }
-                ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
-                ?: hostPub?.let { NatBeamCrypto.computeHostFingerprintB64u(it).takeIf { f -> f.isNotEmpty() } }
             if (hostIp.isBlank() || port !in 1..65535 || room.isBlank() || key.isBlank()) null
-            else HotspotJoinPayload(ssid, password, hostIp, port, room, key, hostPub, hostFp)
+            else HotspotJoinPayload(ssid, password, hostIp, port, room, key, hostPub)
         }.getOrNull()
     }
 
@@ -1040,7 +770,7 @@ object NatBeamProtocol {
     }
 
     fun chunkAadBytes(id: String, index: Long): ByteArray =
-        "natbeam-chunk-v2|$id|\${index and 0xFFFFFFFFL}".toByteArray(Charsets.UTF_8)
+        "natbeam-chunk-v2|\$id|\${index and 0xFFFFFFFFL}".toByteArray(Charsets.UTF_8)
 
     fun canonicalHostPayload(
         kind: String,
@@ -1050,17 +780,8 @@ object NatBeamProtocol {
         seq: Long,
         issuedAt: Long
     ): ByteArray =
-        "natbeam-host-v2|$kind|\${normalizeRoomCode(roomCode)}|$hostPub|$targetInstanceId|$seq|$issuedAt"
+        "natbeam-host-v2|\$kind|\${normalizeRoomCode(roomCode)}|\$hostPub|\$targetInstanceId|\$seq|\$issuedAt"
             .toByteArray(Charsets.UTF_8)
-
-    fun canonicalPeerKeyBindingPayloadV3(
-        roomCode: String,
-        identityPub: String,
-        ecdhPub: String,
-        nonceB64u: String
-    ): ByteArray = NatBeamCrypto.canonicalPeerKeyBindingPayloadV3(
-        normalizeRoomCode(roomCode), identityPub, ecdhPub, nonceB64u
-    )
 
     fun canonicalPairAckPayload(
         roomCode: String,
@@ -1070,15 +791,7 @@ object NatBeamProtocol {
         clientEcdhPub: String,
         issuedAt: Long
     ): ByteArray =
-        "natbeam-pair-v2|\${normalizeRoomCode(roomCode)}|$hostPub|$hostEcdhPub|$clientIdPub|$clientEcdhPub|$issuedAt"
-            .toByteArray(Charsets.UTF_8)
-
-    fun canonicalEcdhBindingPayload(
-        roomCode: String,
-        idPub: String,
-        ecdhPub: String
-    ): ByteArray =
-        "natbeam-ecdh-v2|\${normalizeRoomCode(roomCode)}|$idPub|$ecdhPub"
+        "natbeam-pair-v2|\${normalizeRoomCode(roomCode)}|\$hostPub|\$hostEcdhPub|\$clientIdPub|\$clientEcdhPub|\$issuedAt"
             .toByteArray(Charsets.UTF_8)
 
     data class DecodedDirectSignal(
@@ -1108,7 +821,7 @@ object NatBeamProtocol {
             json.put("p", guestPub)
         }
         val raw = json.toString().toByteArray(Charsets.UTF_8)
-        if (forceRaw) return "$kind:r:\${NatBeamCrypto.encodeBase64Url(raw)}"
+        if (forceRaw) return "\$kind:r:\${NatBeamCrypto.encodeBase64Url(raw)}"
         return runCatching {
             val deflater = Deflater(Deflater.BEST_COMPRESSION, true)
             deflater.setInput(raw)
@@ -1120,9 +833,9 @@ object NatBeamProtocol {
                 out.write(buf, 0, n)
             }
             deflater.end()
-            "$kind:z:\${NatBeamCrypto.encodeBase64Url(out.toByteArray())}"
+            "\$kind:z:\${NatBeamCrypto.encodeBase64Url(out.toByteArray())}"
         }.getOrElse {
-            "$kind:r:\${NatBeamCrypto.encodeBase64Url(raw)}"
+            "\$kind:r:\${NatBeamCrypto.encodeBase64Url(raw)}"
         }
     }
 
@@ -1215,8 +928,8 @@ object NatBeamProtocol {
         val host = uri.host?.lowercase() ?: return null
         val port = if (uri.port > 0 && uri.port != 443) ":\${uri.port}" else ""
         val path = uri.rawPath.orEmpty().trimEnd('/')
-        val query = uri.rawQuery?.let { "?$it" } ?: ""
-        "wss://$host$port$path$query"
+        val query = uri.rawQuery?.let { "?\$it" } ?: ""
+        "wss://\$host\$port\$path\$query"
     }.getOrNull()
 
     fun isValidTurnUrl(raw: String): Boolean {
@@ -1299,116 +1012,27 @@ object NatBeamProtocol {
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.util.Base64
-import com.natbeam.app.model.AppSettings
-import com.natbeam.app.model.TurnSettings
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import com.natbeam.app.model.AppSettings
+import com.natbeam.app.model.TurnSettings
 import com.natbeam.app.protocol.NatBeamProtocol
 import org.json.JSONArray
-import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets
-import java.security.KeyStore
-import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
-import javax.crypto.spec.GCMParameterSpec
 
-/**
- * Stores non-secret preferences normally and encrypts credentials/identity material
- * with a non-exportable Android Keystore AES-256-GCM key. If Keystore operations fail,
- * secret persistence fails closed rather than writing private keys in plaintext.
- */
 class SecureSettingsStore(context: Context) {
-    private val appContext = context.applicationContext
-    // Retain the existing preference stores so upgrades preserve settings and identity records.
-    // Secrets are additionally wrapped with a dedicated Android Keystore key below, so a
-    // failure of EncryptedSharedPreferences cannot turn private-key writes into plaintext.
     private val prefs: SharedPreferences = runCatching {
-        val masterKey = MasterKey.Builder(appContext)
+        val masterKey = MasterKey.Builder(context)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
         EncryptedSharedPreferences.create(
-            appContext,
+            context,
             "natbeam_secure_prefs",
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
         )
     }.getOrElse {
-        appContext.getSharedPreferences("natbeam_fallback_prefs", Context.MODE_PRIVATE)
-    }
-
-    private companion object {
-        const val KEY_ALIAS = "com.natbeam.settings.wrap.v1"
-        const val SECRET_PREFIX = "ks1:"
-        const val GCM_IV_BYTES = 12
-        const val GCM_TAG_BITS = 128
-    }
-
-    private fun getOrCreateWrappingKey(): SecretKey {
-        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (keyStore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        val builder = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setRandomizedEncryptionRequired(true)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            builder.setUnlockedDeviceRequired(false)
-        }
-        generator.init(builder.build())
-        return generator.generateKey()
-    }
-
-    private fun protectSecret(value: String, purpose: String): String {
-        val key = getOrCreateWrappingKey()
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, key)
-        cipher.updateAAD("NATBeam-Settings-v1:$purpose".toByteArray(StandardCharsets.UTF_8))
-        val encrypted = cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8))
-        val iv = cipher.iv
-        require(iv.size == GCM_IV_BYTES) { "Unexpected Android Keystore GCM IV size" }
-        val packed = ByteBuffer.allocate(iv.size + encrypted.size).put(iv).put(encrypted).array()
-        return SECRET_PREFIX + Base64.encodeToString(packed, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-    }
-
-    private fun unprotectSecret(value: String, purpose: String): String? {
-        if (!value.startsWith(SECRET_PREFIX)) return null
-        return runCatching {
-            val packed = Base64.decode(value.removePrefix(SECRET_PREFIX), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
-            require(packed.size > GCM_IV_BYTES + 16) { "Protected preference is truncated" }
-            val iv = packed.copyOfRange(0, GCM_IV_BYTES)
-            val ciphertext = packed.copyOfRange(GCM_IV_BYTES, packed.size)
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateWrappingKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
-            cipher.updateAAD("NATBeam-Settings-v1:$purpose".toByteArray(StandardCharsets.UTF_8))
-            String(cipher.doFinal(ciphertext), StandardCharsets.UTF_8)
-        }.getOrNull()
-    }
-
-    /** Migrates a legacy plaintext value only after Keystore encryption succeeds. */
-    private fun readSecret(key: String, purpose: String): String {
-        val stored = prefs.getString(key, null) ?: return ""
-        if (stored.startsWith(SECRET_PREFIX)) return unprotectSecret(stored, purpose).orEmpty()
-        if (stored.isBlank()) return ""
-        val protected = runCatching { protectSecret(stored, purpose) }.getOrNull() ?: return ""
-        if (!prefs.edit().putString(key, protected).commit()) {
-            // Fail closed without crashing startup or retaining a usable plaintext secret.
-            runCatching { prefs.edit().remove(key).commit() }
-            return ""
-        }
-        return stored
-    }
-
-    private fun writeSecret(key: String, purpose: String, value: String) {
-        val protected = if (value.isEmpty()) "" else protectSecret(value, purpose)
-        check(prefs.edit().putString(key, protected).commit()) { "Could not persist protected setting: $key" }
+        context.getSharedPreferences("natbeam_fallback_prefs", Context.MODE_PRIVATE)
     }
 
     fun loadSettings(): AppSettings {
@@ -1429,31 +1053,31 @@ class SecureSettingsStore(context: Context) {
             turn = TurnSettings(
                 enabled = prefs.getBoolean("turn_enabled", false),
                 url = prefs.getString("turn_url", "") ?: "",
-                username = readSecret("turn_user", "turn_user"),
-                credential = readSecret("turn_pass", "turn_pass")
+                username = prefs.getString("turn_user", "") ?: "",
+                credential = prefs.getString("turn_pass", "") ?: ""
             ),
             autoAccept = prefs.getBoolean("auto_accept", false),
             preferredHotspotSsid = prefs.getString("hs_ssid", "NATBeam-Hotspot")
                 ?.takeIf { it.isNotBlank() }?.take(32) ?: "NATBeam-Hotspot",
-            preferredHotspotPassword = readSecret("hs_password", "hs_password").take(63)
+            preferredHotspotPassword = prefs.getString("hs_password", "")?.take(63) ?: ""
         )
     }
 
     fun saveSettings(settings: AppSettings) {
         val arr = JSONArray()
         settings.customTrackers.mapNotNull { NatBeamProtocol.canonicalizeWss(it) }.forEach { arr.put(it) }
-        check(prefs.edit()
+        prefs.edit()
             .putString("web_base_url", NatBeamProtocol.normalizeWebBaseUrl(settings.webBaseUrl))
             .putString("device_name", settings.deviceName.trim().take(40))
             .putString("custom_trackers", arr.toString())
             .putBoolean("turn_enabled", settings.turn.enabled)
             .putString("turn_url", settings.turn.url.trim())
+            .putString("turn_user", settings.turn.username.trim())
+            .putString("turn_pass", settings.turn.credential)
             .putBoolean("auto_accept", settings.autoAccept)
             .putString("hs_ssid", settings.preferredHotspotSsid.trim().take(32).ifEmpty { "NATBeam-Hotspot" })
-            .commit()) { "Could not persist NATBeam settings" }
-        writeSecret("turn_user", "turn_user", settings.turn.username.trim())
-        writeSecret("turn_pass", "turn_pass", settings.turn.credential)
-        writeSecret("hs_password", "hs_password", settings.preferredHotspotPassword.take(63))
+            .putString("hs_password", settings.preferredHotspotPassword.take(63))
+            .apply()
     }
 
     fun loadCachedFeed(): Pair<List<String>, Long> {
@@ -1469,56 +1093,14 @@ class SecureSettingsStore(context: Context) {
     fun saveCachedFeed(urls: List<String>, timestamp: Long) {
         val arr = JSONArray()
         urls.forEach { arr.put(it) }
-        prefs.edit().putLong("feed_ts", timestamp).putString("feed_urls", arr.toString()).apply()
+        prefs.edit()
+            .putLong("feed_ts", timestamp)
+            .putString("feed_urls", arr.toString())
+            .apply()
     }
 
     fun clearFeedCache() {
         prefs.edit().remove("feed_ts").remove("feed_urls").apply()
-    }
-
-    data class PersistedHostIdentity(
-        val room: String,
-        val pubB64u: String,
-        val privPkcs8B64u: String,
-        val seq: Long
-    )
-
-    fun saveHostIdentity(room: String, pubB64u: String, privPkcs8B64u: String, seq: Long) {
-        val protectedPrivate = protectSecret(privPkcs8B64u, "host_identity_private_key")
-        check(prefs.edit()
-            .putString("host_id_room", room.trim().uppercase())
-            .putString("host_id_pub", pubB64u)
-            .putString("host_id_priv", protectedPrivate)
-            .putLong("host_id_seq", seq)
-            .commit()) { "Could not persist protected host identity" }
-    }
-
-    fun loadHostIdentity(room: String): PersistedHostIdentity? {
-        val savedRoom = prefs.getString("host_id_room", "")?.trim()?.uppercase().orEmpty()
-        if (savedRoom.isEmpty() || savedRoom != room.trim().uppercase()) return null
-        val pub = prefs.getString("host_id_pub", "").orEmpty()
-        val storedPrivate = prefs.getString("host_id_priv", "").orEmpty()
-        if (pub.isEmpty() || storedPrivate.isEmpty()) return null
-        val privateKey = if (storedPrivate.startsWith(SECRET_PREFIX)) {
-            unprotectSecret(storedPrivate, "host_identity_private_key") ?: return null
-        } else {
-            // Legacy data was stored in plaintext. Migrate only if it can be encrypted
-            // successfully; otherwise refuse to load it and never perpetuate plaintext.
-            val encrypted = runCatching { protectSecret(storedPrivate, "host_identity_private_key") }.getOrNull()
-                ?: return null
-            if (!prefs.edit().putString("host_id_priv", encrypted).commit()) return null
-            storedPrivate
-        }
-        return PersistedHostIdentity(savedRoom, pub, privateKey, prefs.getLong("host_id_seq", 0L))
-    }
-
-    fun clearHostIdentity() {
-        prefs.edit()
-            .remove("host_id_room")
-            .remove("host_id_pub")
-            .remove("host_id_priv")
-            .remove("host_id_seq")
-            .apply()
     }
 }
 `,

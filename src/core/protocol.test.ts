@@ -10,7 +10,6 @@ import {
   canonicalizeWssUrl,
   chunkAadBytes,
   computeChunkSize,
-  computeHostFingerprintB64u,
   decodeDirectSignal,
   encodeDirectSignal,
   generateOfferId,
@@ -26,7 +25,6 @@ import {
   shouldReplaceDuplicatePeer,
   sortTrackersByStatusAndLatency,
   unpackBinaryChunk,
-  validateFileOffer,
 } from './protocol';
 import {
   aesGcmDecrypt,
@@ -34,10 +32,7 @@ import {
   computePairwiseSasWords,
   computeSasWords,
   decryptControlMessage,
-  deriveEcdhSharedX32,
   deriveInfoHashRaw,
-  derivePairSessionKey,
-  generateEcdhKeypair,
   generateIdentityKeypair,
   generateRoomKeyB64u,
   importAes256Key,
@@ -45,8 +40,6 @@ import {
   signPayloadBytes,
   verifyPayloadBytes,
 } from './crypto';
-import { Sha256, sha256Hex as syncSha256Hex } from './sha256';
-import { describeDownloadActions, sanitizeDownloadName, shouldRecommendDiskStreaming } from './downloads';
 
 test('room code matches XXXX-XXXX format and excludes ambiguous characters', () => {
   for (let i = 0; i < 20; i++) {
@@ -68,52 +61,20 @@ test('peer ID uses -NB0001- prefix and 20-byte length', () => {
   assert.match(peerId.slice(8), /^[A-Za-z0-9]{12}$/);
 });
 
-test('invite URL builder emits compact #hf= fingerprint and parses both &hf= and legacy &h=', () => {
+test('invite URL builder uses configured base URL and preserves #k= and #h= fragment', () => {
   const key = generateRoomKeyB64u();
   const hostPub = 'BK4F2aznO7oCOlf_Bui903TYTFsmNPAHSicJ_gjmnsWBl_F_uhuVTtgwRUZuYxHFvoVAx12DsFVCfUm8ONfLQe4';
-  const expectedFp = computeHostFingerprintB64u(hostPub);
-  assert.equal(expectedFp.length, 22);
-
   const url = buildInviteUrl(DEFAULT_WEB_BASE_URL, 'abcd-efgh', key, hostPub);
   assert.equal(
     url,
-    `https://lmehdi.netlify.app/?room=ABCD-EFGH#k=${encodeURIComponent(key)}&hf=${encodeURIComponent(expectedFp)}`,
+    `https://lmehdi.netlify.app/?room=ABCD-EFGH#k=${encodeURIComponent(key)}&h=${encodeURIComponent(hostPub)}`,
   );
 
   const parsed = parseInviteInput(url);
-  assert.deepEqual(parsed, {
-    room: 'ABCD-EFGH',
-    key,
-    hasKey: true,
-    hostPub: null,
-    hasHostPub: false,
-    hostFp: expectedFp,
-    hasHostFp: true,
-  });
-
-  // Legacy &h= full public key links still parse cleanly and derive matching hostFp
-  const legacyUrl = `https://lmehdi.netlify.app/?room=ABCD-EFGH#k=${encodeURIComponent(key)}&h=${encodeURIComponent(hostPub)}`;
-  const legacyParsed = parseInviteInput(legacyUrl);
-  assert.deepEqual(legacyParsed, {
-    room: 'ABCD-EFGH',
-    key,
-    hasKey: true,
-    hostPub,
-    hasHostPub: true,
-    hostFp: expectedFp,
-    hasHostFp: true,
-  });
+  assert.deepEqual(parsed, { room: 'ABCD-EFGH', key, hasKey: true, hostPub, hasHostPub: true });
 
   const bareParsed = parseInviteInput('xy23-45ab');
-  assert.deepEqual(bareParsed, {
-    room: 'XY23-45AB',
-    key: null,
-    hasKey: false,
-    hostPub: null,
-    hasHostPub: false,
-    hostFp: null,
-    hasHostFp: false,
-  });
+  assert.deepEqual(bareParsed, { room: 'XY23-45AB', key: null, hasKey: false, hostPub: null, hasHostPub: false });
 
   assert.equal(isPrivateLanHttpUrl('http://192.168.43.1:45457/'), 'http://192.168.43.1:45457/');
   assert.equal(isPrivateLanHttpUrl('http://10.0.0.2:45457/?room=ABCD-2345'), 'http://10.0.0.2:45457/?room=ABCD-2345');
@@ -363,71 +324,3 @@ test('shouldReplaceDuplicatePeer picks the exact same winner from both PC and Ph
   // Exact tie keeps existing.
   assert.equal(shouldReplaceDuplicatePeer(pcOffer, pcOffer), false);
 });
-
-test('incremental pure-JS Sha256 matches WebCrypto digest across empty, single, and chunked inputs', async () => {
-  const vectors = [
-    new Uint8Array(0),
-    new TextEncoder().encode('abc'),
-    new TextEncoder().encode('natbeam-incremental-sha256-test-payload!'.repeat(300)),
-  ];
-  for (const data of vectors) {
-    const subtleHex = await sha256Hex(data);
-    assert.equal(syncSha256Hex(data), subtleHex);
-
-    const inc = new Sha256();
-    for (let i = 0; i < data.length; i += 37) {
-      inc.update(data.subarray(i, Math.min(data.length, i + 37)));
-    }
-    assert.equal(inc.digestHex(), subtleHex);
-  }
-});
-
-test('validateFileOffer enforces size/chunkSize/totalChunks consistency and bounds', () => {
-  assert.equal(validateFileOffer(0, 65536, 0), true);
-  assert.equal(validateFileOffer(65536, 65536, 1), true);
-  assert.equal(validateFileOffer(65537, 65536, 2), true);
-  assert.equal(validateFileOffer(-1, 65536, 0), false);
-  assert.equal(validateFileOffer(100, 0, 1), false);
-  assert.equal(validateFileOffer(100, 65536, 9999999), false);
-  assert.equal(validateFileOffer(100, 65536, 2), false);
-});
-
-test('download lifecycle action descriptors avoid redundant buttons', () => {
-  assert.deepEqual(
-    describeDownloadActions({ direction: 'in', status: 'done', downloadState: 'pending', hasBlob: true, verified: true }),
-    { primaryAction: 'save', showFreeRam: false, showDiscard: true, statusNote: 'Ready to save · SHA-256 verified' },
-  );
-  assert.deepEqual(
-    describeDownloadActions({ direction: 'in', status: 'done', downloadState: 'downloaded', hasBlob: true, verified: true }),
-    { primaryAction: 'save_again', showFreeRam: true, showDiscard: false, statusNote: 'Downloaded · SHA-256 verified' },
-  );
-  assert.deepEqual(
-    describeDownloadActions({ direction: 'in', status: 'done', downloadState: 'released', hasBlob: false, verified: true }),
-    { primaryAction: 'none', showFreeRam: false, showDiscard: false, statusNote: 'Downloaded · SHA-256 verified' },
-  );
-  assert.deepEqual(
-    describeDownloadActions({ direction: 'in', status: 'done', downloadState: 'saved_to_disk', hasBlob: false, verified: true }),
-    { primaryAction: 'none', showFreeRam: false, showDiscard: false, statusNote: 'Saved to disk · SHA-256 verified' },
-  );
-  assert.equal(sanitizeDownloadName('../evil/file:name?.bin'), '_evil_file_name_.bin');
-  assert.equal(shouldRecommendDiskStreaming(512 * 1024 * 1024), true);
-  assert.equal(shouldRecommendDiskStreaming(1024), false);
-});
-
-test('ECDH P-256 ephemeral agreement derives identical forward-secret session keys on both peers', async () => {
-  const a = await generateEcdhKeypair();
-  const b = await generateEcdhKeypair();
-  const sharedA = await deriveEcdhSharedX32(a.privateKey, b.pubB64u);
-  const sharedB = await deriveEcdhSharedX32(b.privateKey, a.pubB64u);
-  assert.deepEqual(sharedA, sharedB);
-  assert.equal(sharedA.byteLength, 32);
-
-  const keyA = await derivePairSessionKey('abcd-2345', sharedA, a.pubB64u, b.pubB64u);
-  const keyB = await derivePairSessionKey('ABCD-2345', sharedB, b.pubB64u, a.pubB64u);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const msg = new TextEncoder().encode('forward-secret chunk');
-  const ct = await aesGcmEncrypt(keyA, iv, msg);
-  const pt = await aesGcmDecrypt(keyB, iv, ct);
-  assert.deepEqual(pt, msg);
-});
-

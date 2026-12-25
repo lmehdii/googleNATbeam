@@ -16,7 +16,6 @@ import org.webrtc.SessionDescription
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
 
 data class WebRtcPathStats(
     val candidateType: String = "direct",
@@ -30,7 +29,6 @@ class WebRtcTransportManager(context: Context) {
     private val factory: PeerConnectionFactory
     private val iceListeners = ConcurrentHashMap<PeerConnection, () -> Unit>()
     private val drainWaiters = ConcurrentHashMap<DataChannel, CopyOnWriteArrayList<CompletableDeferred<Unit>>>()
-    private val observedChannels = ConcurrentHashMap.newKeySet<DataChannel>()
 
     init {
         PeerConnectionFactory.initialize(
@@ -65,33 +63,27 @@ class WebRtcTransportManager(context: Context) {
         var ref: PeerConnection? = null
         val observer = object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
-                runCatching { onIceStateChanged(state) }
-            }
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) = onIceStateChanged(state)
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
-                runCatching {
-                    if (state == PeerConnection.IceGatheringState.COMPLETE) {
-                        ref?.let { iceListeners.remove(it)?.invoke() }
-                    }
+                if (state == PeerConnection.IceGatheringState.COMPLETE) {
+                    ref?.let { iceListeners.remove(it)?.invoke() }
                 }
             }
             override fun onIceCandidate(candidate: IceCandidate) = Unit
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
             override fun onAddStream(stream: MediaStream) = Unit
             override fun onRemoveStream(stream: MediaStream) = Unit
-            override fun onDataChannel(dc: DataChannel) {
-                runCatching { onDataChannel(dc) }
-            }
+            override fun onDataChannel(dc: DataChannel) = onDataChannel(dc)
             override fun onRenegotiationNeeded() = Unit
         }
-        ref = runCatching { factory.createPeerConnection(buildRtcConfig(turn), observer) }.getOrNull()
+        ref = factory.createPeerConnection(buildRtcConfig(turn), observer)
         return ref
     }
 
     fun createOrderedDataChannel(pc: PeerConnection): DataChannel? {
         val init = DataChannel.Init().apply { ordered = true }
-        return runCatching { pc.createDataChannel(NatBeamProtocol.DATA_CHANNEL_LABEL, init) }.getOrNull()
+        return pc.createDataChannel(NatBeamProtocol.DATA_CHANNEL_LABEL, init)
     }
 
     /**
@@ -104,58 +96,36 @@ class WebRtcTransportManager(context: Context) {
         onText: (String) -> Unit,
         onBinary: (ByteArray) -> Unit
     ) {
-        if (!observedChannels.add(dc)) return
         drainWaiters.putIfAbsent(dc, CopyOnWriteArrayList())
-        val openDelivered = AtomicBoolean(false)
-        val closeDelivered = AtomicBoolean(false)
-        fun deliverOpenOnce() {
-            if (openDelivered.compareAndSet(false, true)) runCatching { onOpen() }
-        }
-        fun deliverCloseOnce() {
-            if (closeDelivered.compareAndSet(false, true)) runCatching { onClose() }
-        }
-        try {
-            dc.registerObserver(object : DataChannel.Observer {
+        dc.registerObserver(object : DataChannel.Observer {
             override fun onBufferedAmountChange(previousAmount: Long) {
-                runCatching {
-                    if (dc.bufferedAmount() <= NatBeamProtocol.BUFFER_LOW_BYTES) {
-                        notifyDrainWaiters(dc)
-                    }
+                if (dc.bufferedAmount() <= NatBeamProtocol.BUFFER_LOW_BYTES) {
+                    notifyDrainWaiters(dc)
                 }
             }
 
             override fun onStateChange() {
-                runCatching {
-                    when (dc.state()) {
-                        DataChannel.State.OPEN -> deliverOpenOnce()
-                        DataChannel.State.CLOSED -> {
-                            notifyDrainWaiters(dc)
-                            drainWaiters.remove(dc)
-                            observedChannels.remove(dc)
-                            deliverCloseOnce()
-                        }
-                        else -> Unit
+                when (dc.state()) {
+                    DataChannel.State.OPEN -> onOpen()
+                    DataChannel.State.CLOSED -> {
+                        notifyDrainWaiters(dc)
+                        drainWaiters.remove(dc)
+                        onClose()
                     }
+                    else -> Unit
                 }
             }
 
             override fun onMessage(buffer: DataChannel.Buffer) {
-                runCatching {
-                    val data = buffer.data
-                    val bytes = ByteArray(data.remaining())
-                    data.get(bytes)
-                    if (buffer.binary) onBinary(bytes)
-                    else onText(String(bytes, Charsets.UTF_8))
-                }
+                val data = buffer.data
+                val bytes = ByteArray(data.remaining())
+                data.get(bytes)
+                if (buffer.binary) onBinary(bytes)
+                else onText(String(bytes, Charsets.UTF_8))
             }
-            })
-            if (dc.state() == DataChannel.State.OPEN) {
-                deliverOpenOnce()
-            }
-        } catch (error: Throwable) {
-            observedChannels.remove(dc)
-            drainWaiters.remove(dc)
-            runCatching { onClose() }
+        })
+        if (dc.state() == DataChannel.State.OPEN) {
+            onOpen()
         }
     }
 
@@ -229,7 +199,7 @@ class WebRtcTransportManager(context: Context) {
     suspend fun createAnswerAndWaitIce(
         pc: PeerConnection,
         remoteOfferSdp: String,
-        timeoutMs: Long = 2500L
+        timeoutMs: Long = 1500L
     ): String? {
         val remoteDone = CompletableDeferred<Boolean>()
         val offerDesc = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
@@ -309,11 +279,6 @@ class WebRtcTransportManager(context: Context) {
     fun closePeerConnection(pc: PeerConnection) {
         iceListeners.remove(pc)
         runCatching { pc.close() }
-        runCatching { pc.dispose() }
-    }
-
-    fun restartIce(pc: PeerConnection) {
-        runCatching { pc.restartIce() }
     }
 
     fun dispose() {

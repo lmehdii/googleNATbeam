@@ -7,10 +7,9 @@ interface PairingCardProps {
   sasWords: string[];
   isHost: boolean;
   onCopyLink: () => Promise<boolean>;
-  onCopyRoomCode: () => Promise<boolean>;
   onShowQr: () => void;
   onScanQr: () => void;
-  onJoinRoom: (room: string, key: string, hostPin: string | null) => void;
+  onJoinRoom: (room: string, key: string | null, hostPub: string | null) => void;
   onEndSession: () => void;
 }
 
@@ -19,7 +18,6 @@ export const PairingCard: React.FC<PairingCardProps> = ({
   sasWords,
   isHost,
   onCopyLink,
-  onCopyRoomCode,
   onShowQr,
   onScanQr,
   onJoinRoom,
@@ -32,7 +30,7 @@ export const PairingCard: React.FC<PairingCardProps> = ({
   const [joinError, setJoinError] = useState('');
 
   const handleRoomClick = async () => {
-    const ok = await onCopyRoomCode();
+    const ok = await onCopyLink();
     if (ok) {
       setRoomCopied(true);
       setTimeout(() => setRoomCopied(false), 1500);
@@ -51,20 +49,16 @@ export const PairingCard: React.FC<PairingCardProps> = ({
     event.preventDefault();
     const parsed = parseInviteInput(joinValue);
     if (!parsed) {
-      setJoinError('Paste a full invite link containing ?room= and #k=.');
-      return;
-    }
-    if (!parsed.hasKey || !parsed.key) {
-      setJoinError('Missing encryption key (#k=). Ask the host to share the full invite link or QR code.');
+      setJoinError('Enter a valid invite link or 8-character room code.');
       return;
     }
     setJoinError('');
     setJoinValue('');
     setJoinOpen(false);
-    onJoinRoom(parsed.room, parsed.key, parsed.hostPub || parsed.hostFp);
+    onJoinRoom(parsed.room, parsed.key, parsed.hostPub);
   };
 
-  const sasLabel = sasWords.length ? sasWords.join(' · ') : 'waiting for peer';
+  const sasLabel = sasWords.length >= 3 ? `${sasWords[0]}-${sasWords[1]}-${sasWords[2]}` : 'waiting for peer';
 
   return (
     <section
@@ -93,11 +87,11 @@ export const PairingCard: React.FC<PairingCardProps> = ({
             <button
               type="button"
               onClick={handleRoomClick}
-              title="Tap to copy room code"
-              aria-label={`Room code ${room}. Tap to copy room code`}
+              title="Tap to copy invite link"
+              aria-label={`Room code ${room}. Tap to copy invite link`}
               className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl border border-line bg-canvas px-4 font-mono text-lg font-bold tracking-wider text-ink tabular-nums transition-colors hover:bg-surface-muted focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <span>{roomCopied ? 'Code copied' : room || '—'}</span>
+              <span>{roomCopied ? 'Link copied' : room || '—'}</span>
               {roomCopied ? (
                 <Check className="h-4 w-4 text-ok" aria-hidden="true" />
               ) : (
@@ -197,7 +191,7 @@ export const PairingCard: React.FC<PairingCardProps> = ({
           className="mt-4 border-t border-line pt-4"
         >
           <label htmlFor="join-room-input" className="mb-1.5 block text-xs font-medium text-ink-secondary">
-            Paste full invite link (with #k= encryption key)
+            Paste invite link or room code
           </label>
           <div className="flex flex-wrap items-center gap-2.5">
             <input

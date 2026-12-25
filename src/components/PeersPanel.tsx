@@ -19,7 +19,7 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
   onDeclinePeer,
   onDisconnectPeer,
 }) => {
-  const verifiedPeers = peers.filter((p) => p.verified && p.securityReady);
+  const verifiedPeers = peers.filter((p) => p.verified);
   const handshakingCount = peers.length - verifiedPeers.length;
   const approvedCount = verifiedPeers.filter((p) => p.admission === 'approved').length;
 
@@ -46,7 +46,10 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
       ) : (
         <ul className="divide-y divide-line">
           {verifiedPeers.map((peer) => {
-            const sasLabel = peer.sasWords?.length ? peer.sasWords.join(' · ') : null;
+            const sasLabel =
+              peer.sasWords && peer.sasWords.length >= 3
+                ? `${peer.sasWords[0]}-${peer.sasWords[1]}-${peer.sasWords[2]}`
+                : null;
 
             if (peer.admission === 'pending') {
               if (isHost) {
@@ -62,7 +65,7 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
                       <span className="text-xs font-medium text-warn">Pending</span>
                     </div>
                     <p className="mt-1 text-xs text-ink-secondary">
-                      Identity authenticated · v3 pairwise encryption confirmed · approve to enable files and clipboard.
+                      Key verified · approve to enable files and shared clipboard.
                     </p>
                     {sasLabel && (
                       <p className="mt-1.5 font-mono text-xs font-semibold text-ink">
@@ -134,7 +137,7 @@ export const PeersPanel: React.FC<PeersPanelProps> = ({
                     {peer.name}
                     {peer.remoteIsHost ? ' (Host)' : ''}
                   </span>
-                  <span className="text-xs font-semibold text-ok">Encrypted · approved</span>
+                  <span className="text-xs font-semibold text-ok">Approved</span>
                 </div>
 
                 <dl className="mt-2 space-y-1 text-xs">
