@@ -897,9 +897,9 @@ class NatBeamViewModel(
             lanDiscovery.advertise(tag, prefix, lanPort)
             lanDiscovery.discover(tag) { host, port -> connectIfNew(host, port) }
             lanBeacon.start(
-                tag = tag,
-                prefix = prefix,
-                port = lanPort,
+                hmacRoomTag = tag,
+                instancePrefix = prefix,
+                tcpPort = lanPort,
                 shouldPause = { sessions.values.any { it.verified && it.approved } }
             ) { host, port, _ -> connectIfNew(host, port) }
         }

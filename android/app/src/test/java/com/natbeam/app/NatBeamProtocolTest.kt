@@ -194,7 +194,7 @@ class NatBeamProtocolTest {
         assertEquals(sas1, sas2)
         assertEquals(4, sas1.size)
 
-        // NB1 carries room, key, and hostPub; invite URL carries #h=
+        // NB1 carries room, key, and hostPub; invite URL carries compact #hf= (legacy #h= still parses)
         val keyB64u = NatBeamCrypto.encodeBase64Url(key)
         val nb1 = NatBeamProtocol.encodeDirectSignal("NB1", "v=0\r\ns=-\r\n", room = "ABCD-2345", key = keyB64u, hostPub = hostPub)
         val decoded = NatBeamProtocol.decodeDirectSignalDetails(nb1)
@@ -202,9 +202,16 @@ class NatBeamProtocolTest {
         assertEquals("ABCD-2345", decoded?.room)
         assertEquals(keyB64u, decoded?.key)
         assertEquals(hostPub, decoded?.hostPub)
+        val expectedFp = NatBeamCrypto.computeHostFingerprintB64u(hostPub)
         val invite = NatBeamProtocol.buildInviteUrl("https://lmehdi.netlify.app", "ABCD-2345", keyB64u, hostPub)
+        assertTrue(invite.contains("&hf="))
         val parsedInvite = NatBeamProtocol.parseInviteInput(invite)
-        assertEquals(hostPub, parsedInvite?.hostPub)
+        assertNull(parsedInvite?.hostPub)
+        assertEquals(expectedFp, parsedInvite?.hostFp)
+        val legacyInvite = "https://lmehdi.netlify.app/?room=ABCD-2345#k=$keyB64u&h=${java.net.URLEncoder.encode(hostPub, "UTF-8")}"
+        val parsedLegacy = NatBeamProtocol.parseInviteInput(legacyInvite)
+        assertEquals(hostPub, parsedLegacy?.hostPub)
+        assertEquals(expectedFp, parsedLegacy?.hostFp)
 
         // Deterministic duplicate-peer tie-breaker matches Web protocol exactly
         assertTrue(
